@@ -1,0 +1,508 @@
+/* Personal course and formula views share the existing room palette. */
+#atlas {
+  --at-edge: color-mix(in srgb, var(--accent) 20%, var(--border));
+  --at-bg: color-mix(in srgb, var(--accent) 6%, var(--panel));
+  --at-gap: clamp(14px, 1.7vw, 22px);
+  max-width: 1220px;
+  margin: 0 auto;
+  overflow-wrap: anywhere;
+}
+#atlas :is(h1, h2, h3, p) {
+  margin: 0;
+}
+#atlas
+  :is(
+    .card,
+    .atlas-main,
+    .atlas-reading,
+    .atlas-formula,
+    .atlas-prose,
+    .atlas-filter,
+    .atlas-line > div,
+    nav
+  ) {
+  min-width: 0;
+}
+#atlas h1 {
+  font-size: clamp(24px, 2.5vw, 32px);
+  line-height: 1.4;
+}
+#atlas h2 {
+  font-size: clamp(18px, 1.7vw, 22px);
+  line-height: 1.5;
+}
+#atlas h3 {
+  font-size: 16px;
+  line-height: 1.55;
+}
+#atlas .atlas-title,
+#atlas .atlas-path,
+#atlas .atlas-turn,
+#atlas .atlas-strip {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+#atlas .atlas-title,
+#atlas .atlas-path {
+  margin-bottom: var(--at-gap);
+}
+#atlas :is(.atlas-title, .atlas-path) > .actions {
+  min-width: 0;
+  max-width: 100%;
+  gap: 8px;
+}
+#atlas #atlas-catalog {
+  width: clamp(224px, 25vw, 316px);
+  max-width: 100%;
+  text-overflow: ellipsis;
+  padding: 7px 9px;
+  font-size: 14px;
+  line-height: 1.6;
+  min-height: 38px;
+  cursor: pointer;
+}
+#atlas[data-catalog]:not([data-catalog='']) #atlas-catalog {
+  background: var(--at-bg);
+  border-color: var(--at-edge);
+  color: var(--accent);
+}
+#atlas #atlas-catalog option {
+  background: var(--panel);
+  color: var(--text);
+}
+#atlas .atlas-edition {
+  display: block;
+  width: fit-content;
+  margin-top: 4px;
+  font-size: 13px;
+}
+#atlas .atlas-title p {
+  margin-top: 5px;
+}
+#atlas .atlas-path {
+  font-size: 14px;
+}
+#atlas .atlas-path nav {
+  flex: 1;
+  min-width: min(100%, 190px);
+  color: var(--muted);
+}
+#atlas .atlas-path nav span {
+  padding: 0 5px;
+  color: var(--muted);
+}
+#atlas .atlas-path nav a:hover,
+#atlas .atlas-link:hover {
+  text-decoration: underline;
+}
+#atlas .atlas-empty {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 13px;
+  padding: clamp(30px, 6vw, 84px) 18px;
+  background: radial-gradient(ellipse at top, var(--at-bg), transparent 80%), var(--panel);
+  border: 1px solid var(--at-edge);
+}
+#atlas .atlas-empty p {
+  color: var(--muted);
+  line-height: 1.9;
+  max-width: 30em;
+}
+#atlas .atlas-icon {
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  background: var(--tint);
+  color: var(--accent);
+  border-radius: 17px;
+}
+#atlas .atlas-icon svg {
+  width: 27px;
+  height: 27px;
+}
+#atlas .atlas-empty .btn {
+  margin-top: 7px;
+}
+#atlas .atlas-filter {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: var(--at-gap);
+}
+#atlas .atlas-filter select {
+  width: clamp(180px, 28%, 330px);
+  max-width: 100%;
+  height: 44px;
+  text-overflow: ellipsis;
+}
+#atlas .atlas-search {
+  position: relative;
+  display: block;
+  flex: 1;
+  min-width: 0;
+}
+#atlas .atlas-search .ico {
+  position: absolute;
+  top: 13px;
+  left: 14px;
+  color: var(--muted);
+  pointer-events: none;
+}
+#atlas .atlas-search input {
+  width: 100%;
+  height: 44px;
+  font-weight: 400;
+  padding-left: 42px;
+}
+#atlas :is(input, textarea, select):focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+#atlas .atlas-count {
+  margin: -4px 0 12px;
+}
+#atlas .atlas-grid {
+  display: grid;
+  gap: var(--at-gap);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+#atlas .atlas-strip {
+  font-size: 13px;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+#atlas .atlas-strip > span:first-child {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 650;
+}
+#atlas .atlas-course,
+#atlas .atlas-formula,
+#atlas .atlas-reading,
+#atlas .atlas-list {
+  padding: clamp(17px, 2vw, 26px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+#atlas .atlas-course {
+  border-color: var(--at-edge);
+  background: linear-gradient(115deg, var(--at-bg), transparent 54%), var(--panel);
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+}
+#atlas .atlas-course::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto auto;
+  width: 132px;
+  height: 96px;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(circle, var(--accent) 1px, transparent 1.3px) right top/10px 10px;
+  mask-image: linear-gradient(215deg, #000, transparent 68%);
+  opacity: 0.12;
+}
+#atlas .atlas-course h2 a {
+  color: var(--text);
+}
+#atlas .atlas-course h2 a:hover {
+  color: var(--accent);
+}
+#atlas .atlas-course .actions,
+#atlas .atlas-formula .actions {
+  margin-top: auto;
+  padding-top: 7px;
+}
+#atlas .atlas-prose {
+  font-size: 15px;
+  line-height: 1.9;
+  white-space: pre-wrap;
+}
+#atlas .atlas-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 14px;
+}
+#atlas .atlas-teasers {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+#atlas .atlas-teasers a,
+#atlas .atlas-contents a {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 5px;
+  font-size: 14px;
+  color: var(--text);
+  line-height: 1.6;
+}
+#atlas :is(.atlas-teasers, .atlas-contents, .atlas-line) a > span,
+#atlas .atlas-line > span {
+  color: var(--muted);
+  font:
+    13px/1.8 ui-monospace,
+    monospace;
+}
+#atlas .atlas-teasers a:hover,
+#atlas .atlas-line:hover h3 {
+  color: var(--accent);
+}
+#atlas .atlas-split {
+  display: grid;
+  grid-template-columns: minmax(212px, 27%) minmax(0, 1fr);
+  gap: var(--at-gap);
+  align-items: start;
+}
+#atlas .atlas-main,
+#atlas .atlas-chapter-formulas {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--at-gap);
+}
+#atlas .atlas-contents {
+  display: grid;
+  gap: 4px;
+  padding: 10px;
+  position: sticky;
+  top: 82px;
+  max-height: calc(100vh - 108px);
+  overflow: auto;
+  scrollbar-width: thin;
+}
+#atlas .atlas-contents h3 {
+  padding: 9px 10px;
+}
+#atlas .atlas-contents a {
+  padding: 10px;
+  border-radius: 8px;
+}
+#atlas .atlas-contents a:hover {
+  background: var(--soft);
+}
+#atlas .atlas-contents a[aria-current] {
+  background: var(--tint);
+  color: var(--accent);
+  font-weight: 650;
+}
+#atlas .atlas-contents a[aria-current] > span {
+  color: inherit;
+}
+#atlas .atlas-contents svg {
+  vertical-align: middle;
+}
+#atlas .atlas-reading {
+  gap: 18px;
+}
+#atlas .atlas-goal {
+  padding: 16px 18px;
+  border-left: 3px solid var(--accent);
+  background: var(--at-bg);
+  border-radius: 0 10px 10px 0;
+}
+#atlas .atlas-goal h3 {
+  color: var(--accent);
+  margin-bottom: 6px;
+  font-size: 14px;
+}
+#atlas .atlas-list {
+  gap: 0;
+}
+#atlas .atlas-list h2 {
+  margin-bottom: 10px;
+}
+#atlas .atlas-line {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 20px;
+  gap: 8px;
+  padding: 17px 0;
+  border-top: 1px solid var(--border);
+}
+#atlas .atlas-line h3 {
+  color: var(--text);
+}
+#atlas .atlas-line .atlas-prose {
+  margin-top: 5px;
+}
+#atlas .atlas-line:last-child {
+  padding-bottom: 0;
+}
+#atlas .atlas-topics,
+#atlas .atlas-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+#atlas .atlas-topics {
+  margin-top: -8px;
+}
+#atlas .atlas-topics button {
+  white-space: normal;
+  text-align: left;
+  max-width: 100%;
+  font-weight: 500;
+}
+#atlas .atlas-topics [aria-pressed='true'] {
+  background: var(--tint);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+#atlas .atlas-ref {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 8px 4px 4px;
+  background: var(--panel);
+  font-size: 12px;
+  color: var(--muted);
+}
+#atlas .atlas-ref:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+#atlas .atlas-ref b {
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--accent);
+  background: var(--tint);
+}
+#atlas .atlas-ref span {
+  max-width: 34ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#atlas .atlas-missing {
+  font-size: 13px;
+  color: var(--muted);
+}
+#atlas #atlas-ask {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+#atlas #atlas-ask textarea {
+  font-weight: 400;
+  min-height: 76px;
+  line-height: 1.7;
+}
+#atlas .atlas-note {
+  display: grid;
+  gap: 4px;
+}
+#atlas .atlas-note b {
+  font-size: 13px;
+  color: var(--accent);
+}
+#atlas .atlas-link {
+  font-size: 13px;
+}
+#atlas .atlas-formula {
+  gap: 12px;
+}
+#atlas .atlas-math {
+  border-radius: 10px;
+  background: var(--at-bg);
+  padding: 18px;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  text-align: center;
+  line-height: 1.9;
+}
+#atlas .atlas-math .katex-display {
+  margin: 0;
+}
+#atlas .atlas-prose .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+#atlas .atlas-math .literal {
+  display: block;
+  white-space: pre-wrap;
+  text-align: left;
+}
+#atlas .atlas-more {
+  margin: 20px auto 0;
+  display: flex;
+}
+@media (max-width: 1030px) {
+  #atlas .atlas-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 900px) {
+  #atlas .atlas-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #atlas .atlas-contents {
+    position: static;
+    max-height: 190px;
+  }
+}
+@media (max-width: 560px) {
+  #atlas .atlas-filter {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 9px;
+  }
+  #atlas .atlas-filter select {
+    width: 100%;
+  }
+  #atlas .atlas-title,
+  #atlas .atlas-path {
+    align-items: flex-start;
+  }
+  #atlas :is(.atlas-title, .atlas-path) > .actions:has(#atlas-catalog) {
+    width: 100%;
+    flex-wrap: nowrap;
+  }
+  #atlas #atlas-catalog {
+    flex: 1;
+    width: 0;
+    font-size: 13px;
+  }
+  #atlas .atlas-strip {
+    font-size: 12px;
+  }
+  #atlas .atlas-contents {
+    max-height: 165px;
+  }
+  #atlas .atlas-reading,
+  #atlas .atlas-formula,
+  #atlas .atlas-course,
+  #atlas .atlas-list {
+    padding: 15px;
+  }
+  #atlas .atlas-math {
+    padding: 15px;
+    font-size: 15px;
+  }
+  #atlas .atlas-course .actions,
+  #atlas .atlas-formula .actions,
+  #atlas-ask .actions {
+    gap: 7px;
+  }
+  #atlas .btn {
+    font-size: 13px;
+  }
+}

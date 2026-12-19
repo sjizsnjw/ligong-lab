@@ -1,0 +1,95 @@
+#dialog:has(#source-preview) h2 {
+  overflow-wrap: anywhere;
+}
+#dialog #source-preview {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+#source-preview .parse-warning,
+#source-preview p,
+#source-preview label {
+  margin: 0;
+}
+#source-preview .parse-warning {
+  font-size: 13px;
+  color: var(--warm);
+}
+#source-preview .parse-warning summary {
+  cursor: pointer;
+  padding: 5px 0;
+}
+#source-preview .src-warning {
+  padding: 3px 0;
+}
+#source-preview :is(.source-ranges, .source-pages, .source-finder) {
+  display: grid;
+  gap: 8px;
+  align-items: end;
+}
+#source-preview .source-ranges {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+}
+#source-preview .source-pages {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+#source-preview .source-finder {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+#source-preview :is(label, select, input, #original) {
+  min-width: 0;
+  max-width: 100%;
+}
+#source-preview select,
+#source-preview input {
+  width: 100%;
+}
+#source-preview .btn {
+  min-height: 39px;
+}
+#source-preview #source-count {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+#source-preview pre.source-text {
+  margin: 0;
+  max-height: clamp(145px, 34vh, 450px);
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overscroll-behavior: contain;
+}
+#source-preview mark {
+  background: #ffe99b;
+  color: #47350d;
+  border-radius: 3px;
+}
+#source-preview mark[aria-current] {
+  background: #096450;
+  color: #fff;
+  outline: 2px solid #43ceb1;
+  outline-offset: 1px;
+}
+#source-preview #page-error:empty {
+  display: none;
+}
+@media (max-width: 540px) {
+  #source-preview .source-finder {
+    grid-template-columns: 1fr 1fr;
+  }
+  #source-preview .source-finder label {
+    grid-column: 1/-1;
+  }
+  #source-preview .source-pages {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #source-preview #page-select {
+    font-size: 14px;
+  }
+  #source-preview .source-finder .btn {
+    padding: 6px;
+  }
+}

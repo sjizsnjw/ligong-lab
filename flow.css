@@ -1,0 +1,286 @@
+.lg-flow {
+  --fg-wire: #879ba7;
+  --fg-focus: #ab5d15;
+  --fg-hint: #fff8ed;
+  --fg-now: var(--accent, #08766b);
+  --fg-soft: var(--tint, #e2f3ef);
+  --fg-text: var(--text, #18262e);
+  --fg-panel: var(--panel, #fff);
+  --fg-border: var(--border, #d9e3e7);
+  --fg-muted: var(--muted, #586a75);
+  width: 100%;
+  min-width: 0;
+  color: var(--fg-text);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+[data-theme='dark'] .lg-flow {
+  --fg-wire: #728c96;
+  --fg-focus: #ffc07e;
+  --fg-hint: #433629;
+}
+.lg-flow * {
+  box-sizing: border-box;
+}
+.lg-flow [hidden] {
+  display: none !important;
+}
+.lg-flow button {
+  min-width: 0;
+  background: var(--fg-panel);
+  color: var(--fg-text);
+  border: 1px solid var(--fg-border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  min-height: 34px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.lg-flow button:hover:not(:disabled) {
+  color: var(--fg-now);
+  border-color: var(--fg-now);
+}
+.lg-flow button:focus-visible {
+  outline: 2px solid var(--fg-now);
+  outline-offset: 2px;
+  z-index: 5;
+}
+.lg-flow button:disabled {
+  opacity: 0.52;
+  cursor: default;
+}
+.lg-flow .fg-head,
+.lg-flow .fg-tools,
+.lg-flow .fg-choices,
+.lg-flow .fg-trail {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lg-flow .fg-head {
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 9px;
+}
+.lg-flow .fg-status,
+.lg-flow .fg-caption,
+.lg-flow .fg-trail {
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+.lg-flow .fg-next,
+.lg-flow .fg-play[aria-pressed='true'] {
+  color: var(--fg-now);
+  background: var(--fg-soft);
+  border-color: transparent;
+  font-weight: 650;
+}
+.lg-flow .fg-window {
+  width: 100%;
+  max-height: clamp(280px, 59vh, 580px);
+  overflow: auto;
+  border: 1px solid var(--fg-border);
+  border-radius: 12px;
+  background: var(--bg, #f6f8fa);
+  scrollbar-width: thin;
+  background-image: radial-gradient(var(--fg-border) 0.85px, transparent 0.95px);
+  background-size: 17px 17px;
+  position: relative;
+  isolation: isolate;
+}
+.lg-flow .fg-board {
+  position: relative;
+  min-height: 1px;
+}
+.lg-flow .fg-connectors {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.lg-flow .fg-wire {
+  stroke: var(--fg-wire);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.lg-flow .fg-wire.fg-option {
+  stroke: var(--fg-focus);
+  stroke-width: 2.2;
+}
+.lg-flow .fg-wire.fg-visited {
+  stroke: var(--fg-now);
+  stroke-width: 2.8;
+}
+.lg-flow .fg-tip {
+  fill: var(--fg-wire);
+}
+.lg-flow .fg-tip.fg-option {
+  fill: var(--fg-focus);
+}
+.lg-flow .fg-tip.fg-visited {
+  fill: var(--fg-now);
+}
+.lg-flow .fg-node {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  position: absolute;
+  z-index: 2;
+  min-height: 55px;
+  padding: 10px 11px;
+  box-shadow: 0 2px 6px #1733440a;
+  border-radius: 10px;
+  font-weight: 600;
+  font-size: 14px;
+}
+.lg-flow .fg-num {
+  flex: none;
+  display: grid;
+  place-items: center;
+  height: 25px;
+  min-width: 25px;
+  padding: 0 4px;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 7px;
+  background: var(--soft, #eef3f5);
+  color: var(--fg-muted);
+}
+.lg-flow .fg-name {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.lg-flow .fg-node.fg-option {
+  border-color: var(--fg-focus);
+}
+.lg-flow .fg-node.fg-option .fg-num {
+  color: var(--fg-focus);
+  background: var(--fg-hint);
+}
+.lg-flow .fg-node.fg-seen {
+  border-color: var(--fg-now);
+}
+.lg-flow .fg-node.fg-seen .fg-num {
+  background: var(--fg-soft);
+  color: var(--fg-now);
+}
+.lg-flow .fg-node[aria-current='step'] {
+  background: var(--fg-soft);
+  color: var(--fg-now);
+  box-shadow:
+    inset 0 0 0 1px var(--fg-now),
+    0 3px 9px #17334414;
+}
+.lg-flow .fg-node[aria-current='step'] .fg-num {
+  background: var(--fg-now);
+  color: var(--fg-panel);
+}
+.lg-flow .fg-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  z-index: 1;
+  padding: 2px 8px;
+  min-height: 23px;
+  max-width: 138px;
+  border-radius: 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.lg-flow .fg-label.fg-option {
+  color: var(--fg-focus);
+  background: var(--fg-hint);
+  border-color: var(--fg-focus);
+}
+.lg-flow .fg-label.fg-visited {
+  color: var(--fg-now);
+  background: var(--fg-soft);
+  border-color: var(--fg-now);
+}
+.lg-flow .fg-trail {
+  margin-top: 9px;
+  gap: 5px;
+}
+.lg-flow .fg-crumb {
+  min-height: 28px;
+  padding: 2px 7px;
+  color: var(--fg-now);
+}
+.lg-flow .fg-crumb:last-child {
+  background: var(--fg-soft);
+  font-weight: 650;
+}
+.lg-flow .fg-info {
+  padding: 13px 0 0;
+  overflow-wrap: anywhere;
+}
+.lg-flow .fg-copy h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+  color: var(--fg-now);
+  line-height: 1.5;
+}
+.lg-flow .fg-copy p {
+  margin: 4px 0 9px;
+  white-space: pre-wrap;
+  line-height: 1.7;
+}
+.lg-flow .fg-incoming {
+  color: var(--fg-muted);
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+.lg-flow .fg-choices {
+  margin-top: 8px;
+  gap: 6px 10px;
+}
+.lg-flow .fg-choice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  text-align: left;
+  max-width: 100%;
+  min-height: 36px;
+}
+.lg-flow .fg-choice strong {
+  font-weight: 600;
+  color: var(--fg-now);
+}
+.lg-flow .fg-choice span {
+  color: var(--fg-focus);
+}
+@media (max-width: 520px) {
+  .lg-flow .fg-tools {
+    gap: 5px;
+  }
+  .lg-flow .fg-tools button {
+    padding: 6px 8px;
+  }
+  .lg-flow .fg-node {
+    padding: 8px;
+    gap: 5px;
+    font-size: 13px;
+  }
+  .lg-flow .fg-window {
+    max-height: 47vh;
+  }
+  .lg-flow .fg-choices .fg-caption {
+    width: 100%;
+  }
+}

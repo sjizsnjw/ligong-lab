@@ -1,0 +1,210 @@
+/* Keep zoom available. Text entry should not itself zoom the page on iOS. */
+@media (max-width: 680px), (pointer: coarse) and (max-width: 1024px) {
+  :is(#page, #dialog, #study-clock)
+    :is(textarea, select, input:not([type='range'], [type='checkbox'], [type='radio'], [type='file'])) {
+    font-size: 16px;
+    min-height: 44px;
+    scroll-margin-block: 76px 32px;
+  }
+
+  :is(#page, #dialog) :is(label, .src-pick > span, .actions > *, .exact-controls > *) {
+    min-width: 0;
+  }
+
+  :is(#top, #page, #dialog, #study-clock) .btn,
+  #side .nav,
+  .simple .brand,
+  .subject-shortcuts button,
+  .week-selection button,
+  .week-strip,
+  .exact-pill,
+  .src-pick,
+  .quick-complete button,
+  .tick {
+    min-height: 44px;
+  }
+
+  #top .btn,
+  #dialog [data-act='close'],
+  .src-chip [data-sources='remove'] {
+    min-width: 44px;
+  }
+
+  #page .src-chip [data-sources='remove'] {
+    flex: 0 0 44px;
+    font-size: 20px;
+  }
+
+  #page .src-pick .doc-stamp {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  #page .sc-viz button,
+  #page .sc-viz input[type='range'] {
+    min-height: 44px;
+  }
+
+  #page .sc-viz button {
+    min-width: 44px;
+  }
+
+  #page .tick input[type='checkbox'],
+  #dialog .tick input[type='checkbox'] {
+    width: 19px;
+    height: 19px;
+    margin: 0;
+  }
+
+  :is(#page, #dialog) details > summary {
+    min-height: 42px;
+    padding-block: 10px;
+    overflow-wrap: anywhere;
+  }
+
+  #dialog {
+    padding: 16px;
+    max-width: calc(100% - 2 * max(12px, env(safe-area-inset-left), env(safe-area-inset-right)));
+    max-height: calc(100dvh - 2 * max(12px, env(safe-area-inset-top), env(safe-area-inset-bottom)));
+    overscroll-behavior: contain;
+    scroll-padding-block: 12px;
+  }
+
+  #dialog > .row:first-child {
+    align-items: flex-start;
+    margin-bottom: 10px;
+  }
+
+  #dialog h2 {
+    line-height: 1.4;
+    padding-top: 6px;
+  }
+
+  #dialog .actions > .btn,
+  .src-pick > span {
+    overflow-wrap: anywhere;
+  }
+
+  .shell #page {
+    padding-bottom: calc(32px + env(safe-area-inset-bottom));
+  }
+
+  .shell #top {
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .shell:not(.simple) #top {
+    height: calc(65px + env(safe-area-inset-top));
+  }
+
+  #side {
+    overscroll-behavior: contain;
+    padding-top: calc(18px + env(safe-area-inset-top));
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    padding-left: max(15px, env(safe-area-inset-left));
+  }
+
+  #toast {
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    pointer-events: none;
+  }
+
+  .week-bar {
+    grid-template-columns: 44px repeat(7, minmax(0, 1fr)) 44px;
+  }
+}
+
+/* When a saved plan adds a header link, keep its space on narrow screens. */
+@media (min-width: 360px) and (max-width: 680px) {
+  .shell[data-page='intro'] .connect span {
+    display: inline;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 449px) {
+  .shell[data-page='intro'] .headtools a + .connect span {
+    display: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .simple .intro-bar {
+    padding-block: 12px;
+  }
+
+  .intake .source-buttons {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .intake .source-buttons .add-file {
+    grid-column: 1 / -1;
+  }
+
+  .exact-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  }
+
+  .exact-controls :is(input, select) {
+    width: 100%;
+  }
+
+  #window-repeat {
+    grid-column: 3;
+  }
+
+  #add-window {
+    grid-column: 1 / -1;
+  }
+
+  .week-bar {
+    grid-template-columns: repeat(9, minmax(0, 1fr));
+    gap: 1px;
+    padding-inline: 2px;
+  }
+
+  .week-bar .weekday {
+    padding-inline: 0;
+  }
+}
+
+/* Short landscape screens keep the same on-demand navigation as portrait. */
+@media (pointer: coarse) and (orientation: landscape) and (max-height: 540px) and (max-width: 1024px) {
+  .shell {
+    display: block;
+  }
+
+  .shell:not(.simple) #side {
+    display: none;
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: calc(242px + env(safe-area-inset-left));
+    height: 100dvh;
+    z-index: 6;
+    box-shadow: 8px 0 30px #16272c44;
+  }
+
+  .shell:not(.simple) #side.open {
+    display: flex;
+  }
+
+  #top .menu {
+    display: inline-flex;
+  }
+
+  .shell:not(.simple) #top {
+    height: calc(54px + env(safe-area-inset-top));
+  }
+
+  .shell #page,
+  .shell #top {
+    padding-left: max(19px, env(safe-area-inset-left));
+    padding-right: max(19px, env(safe-area-inset-right));
+  }
+
+  #dialog :is(.send-preview, .plan-preview) .actions {
+    position: static;
+  }
+}
