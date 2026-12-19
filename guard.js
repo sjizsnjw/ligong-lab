@@ -22,6 +22,33 @@
     }
   }
   window.studyBlocked = !!issue
+  // Keep a slow or interrupted connection from leaving a completely blank screen.
+  if (!issue) {
+    var timer = setTimeout(function () {
+      var message = document.getElementById('web-opening-text')
+      if (!message) return
+      message.textContent = '载入较慢，请检查网络。'
+      var retry = document.getElementById('web-retry')
+      retry.hidden = false
+      retry.onclick = function () {
+        window.location.reload()
+      }
+    }, 12000)
+    document.addEventListener('DOMContentLoaded', function () {
+      var start = document.getElementById('web-opening')
+      if (!start) return
+      function finish() {
+        if (document.querySelector('#page > *, .storageWarning')) {
+          clearTimeout(timer)
+          observer.disconnect()
+          start.remove()
+        }
+      }
+      var observer = new MutationObserver(finish)
+      observer.observe(document.body, { childList: true, subtree: true })
+      finish()
+    })
+  }
   if (issue) {
     document.addEventListener('DOMContentLoaded', function () {
       var view = document.createElement('main')

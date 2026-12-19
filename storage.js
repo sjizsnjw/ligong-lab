@@ -41,6 +41,22 @@ const idOK = (x) =>
   typeof x === 'string' && /^[a-zA-Z0-9-]{1,100}$/.test(x) && !Object.hasOwn(Object.prototype, x)
 const plainRecord = (x) => x !== null && typeof x === 'object' && !Array.isArray(x)
 const fileLimit = 25 * 1024 * 1024
+// Some browser profiles implement IndexedDB but reject native Blob records.
+// Read either representation without migrating or rewriting old attachments.
+let byteAttachments = false
+function readAttachment(record) {
+  if (record instanceof Blob && record.size <= fileLimit) return record
+  if (
+    record?.format !== 'attachment-bytes-v1' ||
+    !(record.bytes instanceof ArrayBuffer) ||
+    record.bytes.byteLength !== record.size ||
+    record.size > fileLimit
+  )
+    throw Error('档案附件缺失或不完整。')
+  checkType(record.type)
+  byteAttachments = true
+  return new Blob([record.bytes], { type: record.type })
+}
 function validateBook(y) {
   const exam = (e) =>
     plainRecord(e) &&
@@ -169,8 +185,11 @@ async function bootStudy() {
           if (d.file) {
             const read = tx.objectStore('files').get(d.id)
             read.onsuccess = () => {
-              if (!(read.result instanceof Blob)) problem = Error('档案附件缺失。')
-              else storedFiles.set(d.id, read.result)
+              try {
+                storedFiles.set(d.id, readAttachment(read.result))
+              } catch (error) {
+                problem = error
+              }
             }
           }
       } catch (e) {
@@ -253,31 +272,77 @@ async function fileOp(method, key, blob) {
 async function writeStudy() {
   scheduled = null
   if (locked) return false
-  const tx = labDB.transaction(['study', 'files'], 'readwrite'),
-    done = finished(tx)
-  const store = tx.objectStore('study'),
-    files = tx.objectStore('files')
-  const check = store.get('current')
-  let conflict = false
-  check.onsuccess = () => {
-    try {
-      if (check.result !== undefined ? check.result?.revision !== revision : revision !== 0) {
-        conflict = true
-        tx.abort()
-        return
+  let conflict = false,
+    rejectedBlob = false
+  const inspectFileError = (err) => {
+    if (['UnknownError', 'DataCloneError', 'NotSupportedError'].includes(err?.name)) rejectedBlob = true
+  }
+  // Prepare bytes outside the transaction. Both attempts recheck the same
+  // revision inside a write lock, including after another tab has committed.
+  async function commit(snapshot, asBytes) {
+    let records = writingFiles
+    if (asBytes && writingFiles.size) {
+      records = new Map()
+      for (const [id, blob] of writingFiles) {
+        records.set(
+          id,
+          blob
+            ? {
+                format: 'attachment-bytes-v1',
+                type: blob.type,
+                size: blob.size,
+                bytes: await fileBytes(blob),
+              }
+            : null,
+        )
       }
-      validateBook(data)
-      for (const d of data.docs) if (d.file && !currentFile(d.id)) throw Error('缺失附件。')
-      writingFiles = pendingFiles
-      pendingFiles = new Map()
-      for (const [id, blob] of writingFiles) blob ? files.put(blob, id) : files.delete(id)
-      store.put({ revision: revision + 1, format: 4, ...PlanStore.pack(data) }, 'current')
-    } catch {
-      tx.abort()
     }
+    const tx = labDB.transaction(['study', 'files'], 'readwrite')
+    const done = finished(tx)
+    const store = tx.objectStore('study'),
+      files = tx.objectStore('files')
+    const check = store.get('current')
+    check.onsuccess = () => {
+      try {
+        if (check.result !== undefined ? check.result?.revision !== revision : revision !== 0) {
+          conflict = true
+          tx.abort()
+          return
+        }
+        for (const [id, value] of records) {
+          if (!value) {
+            files.delete(id)
+            continue
+          }
+          try {
+            const put = files.put(value, id)
+            if (!asBytes) put.onerror = () => inspectFileError(put.error)
+          } catch (error) {
+            if (!asBytes) inspectFileError(error)
+            throw error
+          }
+        }
+        store.put(snapshot, 'current')
+      } catch {
+        tx.abort()
+      }
+    }
+    await done
   }
   try {
-    await done
+    validateBook(data)
+    for (const d of data.docs) if (d.file && !currentFile(d.id)) throw Error('缺失附件。')
+    writingFiles = pendingFiles
+    pendingFiles = new Map()
+    const record = { revision: revision + 1, format: 4, ...PlanStore.pack(data) }
+    const snapshot = structuredClone(record)
+    try {
+      await commit(snapshot, byteAttachments)
+    } catch (error) {
+      if (conflict || byteAttachments || !rejectedBlob) throw error
+      await commit(snapshot, true)
+      byteAttachments = true
+    }
     revision++
     for (const [id, blob] of writingFiles) blob ? storedFiles.set(id, blob) : storedFiles.delete(id)
     return true
