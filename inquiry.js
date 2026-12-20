@@ -16,6 +16,7 @@ const Studio = (() => {
       minute: '2-digit',
     })
   let running = null,
+    preparing = null,
     cleanups = [],
     autosave,
     link = null
@@ -38,6 +39,9 @@ const Studio = (() => {
     if (autosave) persist()
   }
   window.addEventListener('pagehide', flush)
+  // Begin the transaction before the storage layer checks for pending
+  // writes. A pagehide-only write can be cancelled by a fast reload.
+  window.addEventListener('beforeunload', flush)
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) flush()
   })
@@ -81,38 +85,102 @@ const Studio = (() => {
     const list = sorted(archived).slice(0, n)
     return list.length
       ? `<div class="grid tiles">${list.map(roomCard).join('')}</div>`
-      : `<div class="card empty-room"><span class="iconBox">${ico('folder')}</span><div><h3>从手头的一页资料开始</h3><p class="sub">上传讲义、实验数据或一道题，写下你想弄懂的地方。推导、交互图和作答会保存在这里。</p></div></div>`
+      : `<div class="card empty-room"><span class="iconBox">${ico('folder')}</span><div><h3>从手头的一页资料开始</h3><p class="sub">按计划上课或直接上传讲义。讲解、推导、互动实验和作答会保存在这里。</p></div></div>`
   }
   function focus(space) {
     const run = active(space)
     if (!run || space.focus == null) return ''
     const b = run.lesson.blocks[space.focus]
     return b
-      ? `<div class="row focus-tag">${chip('围绕 · ' + (b.title || '第 ' + (space.focus + 1) + ' 段'))}${cmd('unfocus', '取消引用', 'plain')}</div>`
+      ? `<div class="row focus-tag">${chip('围绕 · ' + Classroom.blockLabel(b))}${cmd('unfocus', '取消引用', 'plain')}</div>`
       : ''
+  }
+  function lessonPreferences(space) {
+    const inherited = !space.id && space.mode !== 'experiment' ? data.planner?.profile?.preferences : ''
+    return String(space.preferences ?? inherited ?? '')
+      .trim()
+      .slice(0, 30000)
+  }
+  function nextSlot() {
+    if (typeof Planner.learnSlot !== 'function') return
+    const today = localDay()
+    const now = new Date()
+    const time = [now.getHours(), now.getMinutes()].map((v) => String(v).padStart(2, '0')).join(':')
+    const days = [...(data.planner?.days || [])]
+      .filter((d) => d.date >= today)
+      .sort((a, b) => a.date.localeCompare(b.date))
+    let delayed
+    for (const { date, slots } of days) {
+      for (const slot of slots) {
+        if (Cadence.completion(slot.feedback).closed) continue
+        if (date === today && slot.end <= time) {
+          delayed = { date, slot }
+          continue
+        }
+        if (date > today && delayed) return delayed
+        return { date, slot }
+      }
+    }
+    return delayed
+  }
+  function lessonForSlot(date, slotId) {
+    if (!date || !slotId) return
+    return sorted().find(
+      (s) => s.mode !== 'experiment' && s.slotId === slotId && s.planDate === date && active(s),
+    )
+  }
+  function slotCard(space) {
+    if (space.question || space.course || space.chapter || space.selection.length) return ''
+    const next = nextSlot()
+    if (!next) return ''
+    const { date, slot } = next
+    const resume = lessonForSlot(date, slot.id)
+    return `<section class="card upcoming-lesson"><div>
+      <div class="upcoming-time">${ico('calendar')}${esc(date === localDay() ? '今天' : date)}　${esc(slot.start + '–' + slot.end)}</div>
+      <h2>${esc(slot.title)}</h2>
+      <p class="sub">${esc([slot.course, slot.chapter].filter(Boolean).join(' · '))}</p></div>
+      <button type="button" class="btn primary" data-room="planned" data-date="${esc(date)}" data-slot="${esc(slot.id)}">${resume ? '继续上课' : '按计划上课'}　→</button>
+    </section>`
+  }
+  function launchText(space) {
+    return (space.id ? '发送追问' : space.mode === 'experiment' ? '生成交互实验' : '开始上课') + '　→'
   }
   function composer(space) {
     const follow = !!space.id,
-      experiment = space.mode === 'experiment'
+      experiment = space.mode === 'experiment',
+      planned = !follow && !!(space.course || space.chapter || space.slotId),
+      pref = lessonPreferences(space)
     const earlier = sorted().filter((prev) => prev.id !== space.id)
+    const label = follow ? '追问或补充资料' : experiment ? '实验要求' : planned ? '本节学习目标' : '学习内容'
+    const hint = follow
+      ? '写下卡住的地方，或根据这次作答继续学习。'
+      : experiment
+        ? '描述想验证的现象，或上传实验任务书。'
+        : '直接上传讲义就能上课。也可以写课程、章节或想解决的问题。'
     return `<section class="card composer" id="composer">
-   ${follow ? '<h2>继续研习</h2>' : ''}
    <form id="design" autocomplete="off">
     ${focus(space)}
-    <label class="ask-label">${follow ? '接下来想怎么学？' : experiment ? '想做什么实验？' : '你想弄懂什么？'}
-    <textarea rows="${follow ? 3 : 5}" maxlength="2400" id="demand" name="question" placeholder="${follow ? '可以调整图形、指定新的参数、要求另一种推导，或让老师根据刚才的作答出题。' : experiment ? '用自己的话描述想验证的现象、需要调节的量，或直接上传实验要求。' : '告诉我你想解决的问题，或直接上传一页讲义、题目或笔记。'}">${esc(space.question)}</textarea></label>
-    ${Sources.panel(space)}<small class="source-help">可拖入 PDF、课件、表格、照片或粘贴截图。点资料名可以选择原文和附图范围。</small>
-    <details class="preferences" ${space.profile || space.prior ? 'open' : ''}><summary>学习基础与资料范围</summary>
-    <label>目前的基础、目标与偏好<textarea name="profile" maxlength="500" rows="2" placeholder="说说你已有的基础，或希望怎样讲解。">${esc(space.profile)}</textarea></label>
-    ${!follow ? `<label class="tick"><input name="keep-profile" type="checkbox" ${data.rememberProfile ? 'checked' : ''}>作为以后新研习的学习基础，仅保存在此浏览器</label>` : ''}
-    ${earlier.length ? `<label>额外参考哪次研习的学习记录？<select name="prior"><option value="">仅使用当前研习</option>${earlier.map((p) => `<option value="${p.id}" ${space.prior === p.id ? 'selected' : ''}>${esc(cut(p.title, 58))} · ${esc(cardDate(p))}</option>`).join('')}</select></label><small>可带入所选主题的学习摘要、总结、最近作答、错因和实验预测方向。发送前可预览，不会读取该主题的其他原始附件。</small>` : ''}
-    <div class="settings-row"><label>材料处理<select name="scope"><option value="auto">按问题检索相关片段</option><option value="full" ${space.scope === 'full' ? 'selected' : ''}>全部选中页的文字</option></select></label>
-     ${follow ? `<label class="tick"><input type="checkbox" name="context" ${space.context !== false ? 'checked' : ''}>参考本次研习的实验、追问与作答记录</label>` : ''}
-     <label>云端输出上限<select name="limit">${[3000, 6000, 10000, 16000].map((n) => `<option value="${n}" ${n === (space.limit || 6000) ? 'selected' : ''}>${n} tokens</option>`).join('')}</select></label>
-    </div></details>
+    <label class="ask-label">${label}
+    <textarea rows="${planned ? 2 : 3}" maxlength="2400" id="demand" name="question" placeholder="${hint}">${esc(space.question)}</textarea></label>
+    ${Sources.panel(space)}<small class="source-help">可以拖入讲义、课件、表格或照片，也可以粘贴截图。</small>
+    ${
+      experiment
+        ? ''
+        : `<label class="inline-choice">
+      <input type="checkbox" role="switch" name="inlineExperiments" id="inline-experiments" ${data.inlineExperiments !== false ? 'checked' : ''}>
+      <span>课中互动实验<small>适合演示时，直接在讲解里调参数、看变化。</small></span>
+    </label>`
+    }
+    <details class="preferences"><summary>${pref ? '已沿用学习偏好 · 查看或修改' : '学习基础与偏好'}</summary>
+    <label>基础和目标<textarea name="profile" maxlength="500" rows="2" placeholder="说说你已有的基础，或希望怎样讲解。">${esc(space.profile)}</textarea></label>
+    ${pref || space.preferences != null ? `<label>授课偏好（只修改这次研习）<textarea name="preferences" maxlength="30000" rows="3">${esc(pref)}</textarea></label>` : ''}
+    ${!follow && !planned ? `<label class="tick"><input name="keep-profile" type="checkbox" ${data.rememberProfile ? 'checked' : ''}>记住基础和目标，用于以后新建的研习</label>` : ''}
+    ${earlier.length ? `<label>参考其他研习的摘要与作答<select name="prior"><option value="">仅使用当前研习</option>${earlier.map((p) => `<option value="${p.id}" ${space.prior === p.id ? 'selected' : ''}>${esc(cut(p.title, 58))} · ${esc(cardDate(p))}</option>`).join('')}</select></label>` : ''}
+    ${follow ? `<label class="tick"><input type="checkbox" name="context" ${space.context !== false ? 'checked' : ''}>参考这次研习的实验、追问与作答</label>` : ''}
+    </details>
     <div class="model-row"><div class="actions"><select aria-label="教学模型" name="model">${ModelClient.options.map(([key, label]) => `<option value="${key}" ${data.model === key ? 'selected' : ''}>${label}</option>`).join('')}</select>
     ${cmd('connect', 'API 设置', 'plain', 'settings')}</div>
-    <div class="actions">${cmd('preview', '发送预览', 'plain')}<button class="btn primary launch" type="submit">${follow ? '生成下一步' : experiment ? '生成交互实验' : '开始研习'}　→</button></div></div>
+    <div class="actions">${cmd('preview', '查看发送内容', 'plain')}<button class="btn primary launch" type="submit">${launchText(space)}</button></div></div>
     <div id="model-status" class="sub"></div><div id="studio-error" role="alert"></div>
    </form>
   </section>`
@@ -123,8 +191,9 @@ const Studio = (() => {
     const origin = space.planDate ? '#today/' + space.planDate : '#studio'
     const previous = lab ? sorted().filter((s) => s.mode === 'experiment') : []
     return `<div class="inquiry">
-   ${title(lab ? '交互仿真' : '开始研习', lab ? '描述问题或上传任务书。DeepSeek 设计实验，浏览器实时计算参数变化。' : '围绕自己的问题和资料学习，随时可以追问。', space.planDate ? '<a class="btn" href="' + esc(origin) + '">返回当日计划</a>' : '')}
+   ${title(lab ? '交互仿真' : '开始研习', lab ? '描述问题或上传任务书。DeepSeek 设计实验，浏览器实时计算参数变化。' : space.course ? '根据课时目标和学习偏好，完整讲完这一节。' : '按计划上课，也可以直接用自己的资料开始。', space.planDate ? '<a class="btn" href="' + esc(origin) + '">返回当日计划</a>' : '')}
    ${space.course ? '<p class="inquiry-origin">' + ico('book') + esc([space.course, space.chapter].filter(Boolean).join(' · ')) + '</p>' : ''}
+   ${lab ? '' : slotCard(space)}
    ${composer(space)}<div id="live"></div>
    ${space.drafts?.length ? '<div class="actions draft-actions"><button class="btn plain" type="button" data-room="draft">找回之前的输入（' + space.drafts.length + '）</button></div>' : ''}
    ${previous.length ? '<div class="row sectionHead"><h2>我的实验</h2></div><div class="grid tiles">' + previous.map(roomCard).join('') + '</div>' : ''}
@@ -139,6 +208,10 @@ const Studio = (() => {
         `<a class="btn primary" href="#study">${ico('plus')}新建研习</a>`,
       ) +
       tools +
+      (!archived &&
+      (data.labComposer?.question || data.labComposer?.selection?.length || data.labComposer?.drafts?.length)
+        ? '<p><a href="#sim">继续旧版实验草稿</a></p>'
+        : '') +
       (archived && !sorted(true).length
         ? '<p class="sub">没有归档内容。归档的研习保留作答和资料，移出当前复习队列。</p>'
         : listRooms(Infinity, archived)) +
@@ -156,20 +229,26 @@ const Studio = (() => {
       persist()
     }
     const slot = Reflection.find(data.planner, s)
+    const sheetCount = globalThis.AtlasView?.roomSheet?.(s, slot)?.items.length || 0
+    const original =
+      Number.isInteger(r.focus) &&
+      s.runs.find((v) => v.id === r.parent && v.lesson.blocks[r.focus]?.kind === 'check')
     const writeBack = slot ? cmd('reflect', '记到当天计划', 'plain', 'calendar') : ''
     const steps = r.lesson.blocks.map(
       (b, i) =>
-        `<button class="outline-item" data-room="jump/${i}"><span>${String(i + 1).padStart(2, '0')}</span>${esc(b.title || cut(b.text || b.task, 28) || '研习内容')}${r.ui[i]?.marked ? '　★' : ''}</button>`,
+        `<button class="outline-item" data-room="jump/${i}"><span>${String(i + 1).padStart(2, '0')}</span>${esc(Classroom.blockLabel(b))}${r.ui[i]?.marked ? '　★' : ''}</button>`,
     )
     return `<div id="room" data-space="${s.id}" data-run="${r.id}">
-    <div class="row room-header"><div class="actions"><a class="btn plain" href="#studio">我的研习</a><span class="sub"> / </span><strong>${esc(cut(s.title, 46))}</strong></div><div class="actions">${cmd('rename', '改名', 'plain')}${cmd('archive', s.archived ? '恢复研习' : '归档', 'plain')}${s.archived ? cmd('discard', '删除', 'danger') : ''}${cmd('export', '导出讲义')}${cmd('follow', '继续提问', 'primary')}</div></div>
+    <div class="row room-header"><div class="actions"><a class="btn plain" href="#studio">我的研习</a>${s.title === r.lesson.title && r.wholeLesson ? '' : `<span class="sub"> / </span><strong>${esc(cut(s.title, 46))}</strong>`}</div><div class="actions">${cmd('rename', '改名', 'plain')}${cmd('archive', s.archived ? '恢复研习' : '归档', 'plain')}${s.archived ? cmd('discard', '删除', 'danger') : ''}${cmd('export', '导出讲义')}${cmd('follow', '课后追问', 'primary')}</div></div>
     ${s.planDate ? `<div class="actions return-slot"><a class="btn plain return-day" href="#today/${esc(s.planDate)}${slot ? '/' + slot.id : ''}">← 返回 ${esc(s.planDate)} ${slot ? slot.start + '–' + slot.end : ''} 的计划</a>${writeBack}</div>` : ''}<div class="room-grid"><div class="room-body">
-    <div class="question-record"><span class="sub">我的问题 · ${esc(stamp(r.at))}</span><div class="note">${esc(r.question)}</div></div>
-    ${Classroom.render(r)}
+    ${r.wholeLesson ? `<details class="lesson-target"><summary>本节目标 · ${esc(stamp(r.at))}</summary><div class="note">${esc(r.question)}</div></details>` : `<div class="question-record"><span class="sub">我的问题 · ${esc(stamp(r.at))}</span><div class="note">${esc(r.question)}</div></div>`}
+    ${Classroom.render(r, true, sheetCount)}
+    ${original ? `<section class="card return-exercise"><h2>回到这道题</h2><p>${esc(cut(original.lesson.blocks[r.focus].task, 240))}</p><div class="actions"><a class="btn primary" href="${to(s, original)}" data-unit="${r.focus}">回原题修改作答</a><a class="btn" href="#review">复习与订正</a></div></section>` : ''}
     ${r.lesson.missing?.length ? cmd('complete', '继续补充' + r.lesson.missing.join('、'), 'primary') : ''}
-    <section class="card run-meta"><h2>本轮资料与依据</h2>
-    <div class="ref-list">${r.sources.map((x) => `<button type="button" class="btn" data-room="source/${esc(x.id)}">${esc(x.id + ' · ' + x.label)}${x.image ? ' · 图' : ''}</button>`).join('') || '<p class="sub">本轮仅依据你的提问和已选的学习上下文。</p>'}</div>
-    <p class="sub">${esc(modelName(r.metadata.model))} · 输入 ${esc(r.metadata.usage.input)}，输出 ${esc(r.metadata.usage.output)} tokens · ${r.metadata.cny ? '估计费用 ¥' + Number(r.metadata.cny).toFixed(5) : '历史记录'}。请对照原文核查模型的推导、公式和假设。</p>
+    <section class="card run-meta"><h2>课后小结</h2>
+    <details><summary>查看本次引用的资料${r.sources.length ? '（' + r.sources.length + '）' : ''}</summary>
+    <div class="ref-list">${r.sources.map((x) => `<button type="button" class="btn" data-room="source/${esc(x.id)}">${esc(x.id + ' · ' + x.label)}${x.image ? ' · 图' : ''}</button>`).join('') || '<p class="sub">本次依据你的学习目标和已选记录。</p>'}</div>
+    <p class="sub">${esc(modelName(r.metadata.model))} · ${r.metadata.cny ? (r.metadata.requests === 2 ? '含一次修正，合计约 ¥' : '估计费用 ¥') + Number(r.metadata.cny).toFixed(5) : '历史记录'}。请对照原文核查推导、公式和假设。</p></details>
     <details><summary>本轮参考的学习记录</summary><p class="note">${esc(r.memory || '未引用之前的记录')}</p></details>
     <label>我的总结<textarea id="room-note" rows="2" maxlength="4000" placeholder="试着不看推导，写下自己理解的关键点。">${esc(r.note || '')}</textarea></label>${writeBack}${r.noteCopies?.length ? `<details class="note-copies"><summary>其他设备的笔记（${r.noteCopies.length}）</summary>${r.noteCopies.map((v) => '<p class="note">' + esc(v) + '</p>').join('')}</details>` : ''}</section>
     ${r.lesson.next?.length ? `<section class="card paths"><h2>根据本轮内容继续探索</h2>${r.lesson.next.map((t, i) => `<button class="course line" data-room="next/${i}"><strong>${esc(t.title)}</strong><span class="sub">${esc(t.prompt)}</span></button>`).join('')}</section>` : ''}
@@ -191,7 +270,7 @@ const Studio = (() => {
       .slice(0, 2)
       .map(
         (a) =>
-          `<a class="course line" href="${to(a.s, a.r)}" data-unit="${a.i}">${esc(a.b.title || a.b.task)}</a>`,
+          `<a class="course line" href="${to(a.s, a.r)}" data-unit="${a.i}">${esc(Classroom.blockLabel(a.b))}</a>`,
       )
       .join('')}</section>`
   }
@@ -212,20 +291,28 @@ const Studio = (() => {
     const rows = activity()
       .filter((a) => a.answer || a.ui.marked || a.ui.shots?.length)
       .sort((a, b) => (a.ui.next || 'zz').localeCompare(b.ui.next || 'zz'))
+    const pending = (a) => a.answer?.ok === null && !a.answer.self
+    const pendingCount = rows.filter(pending).length
+    const related = (s, r, i) => {
+      const follow = s.runs.findLast((t) => t.parent === r.id && t.focus === i)
+      return follow ? `<a class="btn" href="${to(s, follow)}" data-review-follow>查看这题的追问</a>` : ''
+    }
     const subset = rows.filter((a) =>
       filter === 'errors'
         ? Learning.need(a.answer)
-        : filter === 'star'
-          ? a.ui.marked
-          : filter === 'experiment'
-            ? a.ui.shots?.length
-            : filter === 'due'
-              ? a.ui.next <= localDay()
-              : true,
+        : filter === 'pending'
+          ? pending(a)
+          : filter === 'star'
+            ? a.ui.marked
+            : filter === 'experiment'
+              ? a.ui.shots?.length
+              : filter === 'due'
+                ? a.ui.next <= localDay()
+                : true,
     )
     return (
-      title('研习复习', '回到原来的问题、资料和实验参数，独立检验理解。') +
-      `<div class="tabs">${[['all', '全部记录'], ['due', '到期复习'], ['errors', '待订正'], ...(rows.some((x) => x.ui.shots?.length) ? [['experiment', '实验复盘']] : []), ['star', '收藏']].map(([k, v]) => `<a class="btn ${filter === k ? 'selected' : ''}" href="#review/${k}">${v}</a>`).join('')}</div>
+      title('复习与订正', '回到原来的问题、资料和实验参数，独立检验理解。') +
+      `<div class="tabs">${[['all', '全部记录'], ['due', '到期复习'], ['errors', '待订正'], ...(pendingCount || filter === 'pending' ? [['pending', '待自评 ' + pendingCount]] : []), ...(rows.some((x) => x.ui.shots?.length) ? [['experiment', '实验复盘']] : []), ['star', '收藏']].map(([k, v]) => `<a class="btn ${filter === k ? 'selected' : ''}" href="#review/${k}">${v}</a>`).join('')}</div>
   <div class="grid tiles">${
     subset
       .map(
@@ -236,9 +323,9 @@ const Studio = (() => {
           i,
           ui,
           answer,
-        }) => `<div class="card"><div class="row">${chip(s.title)}<small>${ui.marked ? '★ ' : ''}${esc(ui.next || '')}</small></div><h2>${esc(b.title)}</h2>
-   ${Classroom.prose(b.task || cut(b.text, 180))}${ui.shots?.length ? labSummary(ui) : ''}${answer ? `<p class="sub">${esc(Learning.status(answer))} · 作答 ${ui.attempts.length} 次</p>` : ''}
-   <div class="actions"><a class="btn" href="${to(s, r)}" data-unit="${i}">${ui.shots?.length ? '回到实验' : '回到原文'}</a>${answer ? `<a class="btn primary" href="${to(s, r)}" data-unit="${i}" data-again>重练</a>` : ''}</div></div>`,
+        }) => `<div class="card"><div class="row">${chip(s.title)}<small>${ui.marked ? '★ ' : ''}${esc(ui.next || '')}</small></div><h2>${esc(Classroom.blockLabel(b))}</h2>
+   ${Classroom.prose(b.task || cut(b.text, 180))}${ui.shots?.length ? labSummary(ui) : ''}${answer ? `<p class="sub">${pending({ answer }) ? '开放题待自评' : esc(Learning.status(answer))} · 作答 ${ui.attempts.length} 次</p>` : ''}
+   <div class="actions"><a class="btn" href="${to(s, r)}" data-unit="${i}">${ui.shots?.length ? '回到实验' : pending({ answer }) ? '回到作答' : '回到原文'}</a>${related(s, r, i)}${answer ? `<a class="btn primary" href="${to(s, r)}" data-unit="${i}" data-again>重练</a>` : ''}</div></div>`,
       )
       .join('') || '<div class="card"><p>这里还没有对应记录。</p><a href="#study">带着问题开始研习</a></div>'
   }</div>`
@@ -248,32 +335,42 @@ const Studio = (() => {
   function progress(container) {
     const status = $('#model-status', container)
     if (!status) return
-    status.textContent = '发送前可以核对材料、学习记录和费用。'
+    status.textContent = '发送内容可随时查看。'
     ModelClient.session()
       .then((s) => {
         status.textContent = s.connected
-          ? '本次会话可用 ¥' + Math.max(0, s.limit - s.spent - s.reserved).toFixed(4) + ' · 每次发送前确认'
-          : '尚未设置 DeepSeek 密钥。资料先保存在本机，发送前可预览。'
+          ? '已连接 DeepSeek · 按实际用量计费' +
+            (!current()?.id && current()?.mode !== 'experiment'
+              ? '。整节课未通过核验时，最多再调用一次修正。'
+              : '')
+          : '资料先保存在本机，首次上课时连接自己的 DeepSeek 账户。'
       })
       .catch(() => {
-        status.textContent = ModelClient.web ? '请用新版系统浏览器重新打开。' : '请用理工研习室启动器重新打开。'
+        status.textContent = ModelClient.web
+          ? '请用新版系统浏览器重新打开。'
+          : '请用理工研习室启动器重新打开。'
       })
   }
   async function connect(resume) {
+    const hash = location.hash
     const s = await ModelClient.session()
+    if (hash !== location.hash) return
+    const after = resume ? '保存并生成' : s.connected ? '替换临时密钥' : '暂存密钥'
     modal(
-      'DeepSeek 设置',
+      '连接 DeepSeek',
       `<form id="provider" autocomplete="off">
-    <p class="sub">DeepSeek 使用你自己的 API 账户计费。${ModelClient.web ? '密钥只暂存在当前页面内存里，最多两小时，刷新或关闭页面会清除。确认发送时，浏览器直接连接 api.deepseek.com，密钥不会上传到 GitHub。请在自己信任的设备上使用。' : '密钥只在本机服务内存中保留两小时，不写入文件、学习记录或备份。'}</p>
-    ${s.connected ? `<div class="result">本机已保存临时密钥，${esc(new Date(s.expires).toLocaleTimeString('zh-CN'))} 到期。<br>本次预算 ¥${s.limit} · 已调用 ${s.requests} 次 · 按用量估计 ¥${s.spent.toFixed(5)} · 预留 ¥${s.reserved.toFixed(5)}</div>` : ''}
+    <p>生成时会把本次输入、选中的资料（含图片）、偏好和相关学习记录发送给 DeepSeek，费用由你的 API 账户承担。请先检查资料中的隐私信息，图片不会自动遮挡。</p>
+    <p class="sub">${ModelClient.web ? '密钥只暂存在本页内存，刷新或关闭页面会清除。浏览器直连 api.deepseek.com，不把密钥上传到 GitHub。' : '密钥只暂存在本机服务内存，不写入文件、学习记录或备份。'}最长保留两小时。</p>
+    ${s.connected ? `<div class="result">已连接 · ${esc(new Date(s.expires).toLocaleTimeString('zh-CN'))} 到期。已调用 ${s.requests} 次 · 估计费用 ¥${s.spent.toFixed(5)}</div>` : ''}
     <label>模型<select name="model">${ModelClient.options.map(([m, label]) => `<option value="${m}" ${data.model === m ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
     <label>DeepSeek API Key<input id="provider-secret" type="password" autocapitalize="off" autocorrect="off" autocomplete="off" required spellcheck="false" placeholder="sk-…"></label>
-    <label>本次会话预算上限（元）<input type="number" inputmode="decimal" min=".01" step=".01" max="100" name="cap" value="1.00" required></label>
-    <p class="sub">保存不会调用 API。每次发送给 DeepSeek 都要先查看预览并确认。估算以高峰时段未命中缓存价格为依据，实际金额以 <a href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noopener noreferrer">官方计价</a> 及服务商实际账单为准。</p>
-    <div class="actions"><button class="btn primary">${s.connected ? '替换临时密钥' : ModelClient.web ? '仅在本页暂存' : '仅本机暂存'}</button>${s.connected ? '<button type="button" class="btn" id="disconnect">清除临时密钥</button>' : ''}</div>
+    <p class="sub">${resume ? '点击“保存并生成”将立即继续这次请求。' : '本次只保存设置。'}以后点击上课、追问或生成即同意发送并计费。整节课未通过核验时，最多再调用一次修正，两次都按实际用量计费。费用以 <a href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noopener noreferrer">DeepSeek 账单</a> 为准。</p>
+    <div class="actions"><button class="btn primary">${after}</button>${s.connected ? '<button type="button" class="btn" id="disconnect">清除临时密钥</button>' : ''}</div>
     <p class="danger" id="provider-error" role="alert"></p></form>`,
     )
     const secret = $('#provider-secret')
+    const form = $('#provider')
+    const here = () => hash === location.hash && $('#dialog').open && form.isConnected
     $('#dialog').addEventListener(
       'close',
       () => {
@@ -281,31 +378,42 @@ const Studio = (() => {
       },
       { once: true },
     )
-    $('#provider').onsubmit = async (e) => {
+    form.onsubmit = async (e) => {
       e.preventDefault()
       e.stopPropagation()
-      const f = e.target,
-        key = secret.value.trim()
+      if (!here() || form.inert) return
+      const key = secret.value.trim()
       secret.value = ''
+      form.inert = true
       try {
-        await ModelClient.session('connect', key, +f.elements.cap.value)
-        data.model = f.elements.model.value
+        await ModelClient.session('connect', key, 'usage')
+        if (!here()) return
+        data.model = form.elements.model.value
         close()
         persist()
         render()
         if (typeof resume === 'function') await resume()
-        else if (resume) await prepare(true)
+        else if (resume) await beginLesson()
         else toast('已暂存。尚未发起付费请求。')
       } catch (err) {
-        if ($('#provider-error')) $('#provider-error').textContent = err.message
+        if (here()) {
+          form.inert = false
+          $('#provider-error').textContent = err.message
+          secret.focus()
+        } else toast(err.message)
       }
     }
     if ($('#disconnect'))
       $('#disconnect').onclick = async () => {
-        await ModelClient.session('disconnect')
-        close()
-        render()
-        toast('已清除本次会话密钥。')
+        try {
+          await ModelClient.session('disconnect')
+          if (!here()) return
+          close()
+          render()
+          toast('已清除本次会话密钥。')
+        } catch (err) {
+          if (here()) $('#provider-error').textContent = err.message
+        }
       }
   }
   function buildMemory(s) {
@@ -422,9 +530,48 @@ const Studio = (() => {
     box.className = message ? 'result retry' : ''
     if (message) box.scrollIntoView({ block: 'nearest' })
   }
-  async function prepare(force = false) {
+  function lessonQuestion(space) {
+    const own = space.question.trim()
+    if (own) return own
+    if (space.id && space.context !== false)
+      return '请依据刚才的作答、推导、实验和笔记，讲清尚未掌握的关键点，针对当前困难带我巩固。'
+    if (space.mode === 'experiment' && space.selection.length)
+      return '请从我选中的资料识别实验目标、已知条件和需要操作的量，创建可以调节参数、计算并验证结果的交互实验。材料不足时指出缺口。'
+    const subject = [space.course, space.chapter].filter(Boolean).join(' · ')
+    if (subject || space.selection.length)
+      return (
+        '请结合学习基础和目标，根据' +
+        (space.selection.length ? '我选中的资料' : '课程主题') +
+        '完整讲授' +
+        (subject ? '《' + subject + '》' : '这一课') +
+        '，先解释这节课要解决的问题。'
+      )
+    return ''
+  }
+  function lessonSources(space) {
+    const planner = data.planner
+    const day = space.planDate && planner.days.find((d) => d.date === space.planDate)
+    const slot = day && day.slots.find((v) => v.id === space.slotId)
+    const catalog = (slot && planner.catalogs.find((c) => c.id === slot.catalog)) || planner
+    const course = catalog.courses.find((c) => c.name === space.course)
+    const chapter = course?.chapters.find((v) => v.title === space.chapter)
+    const ids = new Set(slot?.refs?.length ? slot.refs : chapter?.refs || [])
+    const refs = catalog.sources.filter((s) => s.role !== 'schedule' && ids.has(s.id))
+    return { purpose: 'lesson', chapter: space.chapter, refs }
+  }
+  async function beginLesson() {
+    const space = current()
+    if (!space || space.id) return
+    return prepare(false)
+  }
+  function reconnect(space, single = false) {
+    const parent = active(space)?.id
+    return connect(() => current() === space && active(space)?.id === parent && prepare(false, single))
+  }
+  async function prepare(preview = false, single = false) {
     if (locked) return complain('页面已停止写入，请先保存副本并刷新。')
     if (Planner.busy()) return complain('计划正在生成，请等待完成。')
+    if (preparing) return
     if (running) {
       if (running.space === current()) $('#live')?.scrollIntoView({ block: 'start' })
       else toast('上一份研习仍在生成，完成后会自动保存。')
@@ -433,32 +580,48 @@ const Studio = (() => {
     flush()
     const form = $('#design'),
       space = current()
-    if (!form || !form.reportValidity()) return
-    if (form.dataset.parsing) return complain('正在解析资料。请等待本机读取完成。')
-    const question =
-      space.question.trim() ||
-      (space.selection.length
-        ? space.mode === 'experiment'
-          ? '请从我选中的资料识别实验目标、已知条件和需要操作的量，创建可以调节参数、计算并验证结果的交互实验。材料不足时指出缺口。'
-          : '请根据我选中的资料，结合我的学习基础，找出关键问题并带我理解和独立练习。'
-        : '')
-    if (!question) return complain('请先写下希望解决的具体问题。')
+    if (!space || !form || !form.reportValidity()) return
+    if (!space.id && space.mode !== 'experiment') {
+      const saved = lessonForSlot(space.planDate, space.slotId)
+      if (saved) return navigate('studio/' + saved.id + '/' + active(saved).id)
+    }
+    if (form.dataset.parsing) return complain('正在读取资料，请稍候。')
+    const question = lessonQuestion(space)
+    if (!question)
+      return complain(
+        space.mode === 'experiment'
+          ? '请先写下实验要求，或上传实验任务书。'
+          : '上传资料、选择课程或写下学习内容即可开始。',
+      )
     const model = data.model
+    const stillHere = () => form.isConnected && current() === space && model === data.model
     complain('')
     const go = $('.launch', form)
     go.disabled = true
     go.textContent = '整理资料中…'
+    form.inert = true
+    preparing = space
     try {
       const connected = (await ModelClient.session()).connected
-      const m = await Sources.collect(space, question)
+      if (!stillHere()) return
+      if (!connected && !preview) return await reconnect(space, single)
+      const pref = lessonPreferences(space)
+      const profile = [space.profile, pref && !space.profile.includes(pref) ? pref : '']
+        .filter(Boolean)
+        .join('\n')
+      const m = await Sources.collect(space, question, { ...lessonSources(space), preferences: profile })
+      if (!stillHere()) return
       if (m.images.length && model === 'deepseek-v4-pro')
-        throw Error('Pro 不支持图片。请切换到 Flash 或取消附图。')
-      if (!form.isConnected || current() !== space || model !== data.model) return
+        throw Error('本课有图片，Pro 只能阅读文字。请在模型选择里切换到 Flash 后再开始。')
+      const isExperiment = space.mode === 'experiment'
+      const wholeLesson = !space.id && !isExperiment
       let request = {
-        kind: space.mode === 'experiment' ? 'experiment' : 'lesson',
+        kind: isExperiment ? 'experiment' : 'lesson',
+        wholeLesson,
+        inlineExperiments: isExperiment || data.inlineExperiments !== false,
         model,
         question,
-        profile: space.profile,
+        profile,
         memory: buildMemory(space),
         sources: m.sources.map(({ id, label, text, image }) => ({
           id,
@@ -467,40 +630,41 @@ const Studio = (() => {
           ...(image ? { image: true } : {}),
         })),
         images: m.images,
-        maxTokens: space.limit || 6000,
+        maxTokens: wholeLesson || isExperiment ? 32768 : 16000,
       }
-      {
-        const filtered = Outbound.filter(request)
-        if (filtered.count) {
-          request = filtered.request
-          m.sources = m.sources.map((s, i) => ({ ...s, ...request.sources[i] }))
-          ;(m.warnings ??= []).push(
-            '部分文字含疑似密钥或口令。已在本次发送内容中隐藏，请检查下方预览。原始资料仍在本机，导出备份时请妥善保管。',
-          )
-        }
-        if (m.images.length) (m.warnings ??= []).push('请检查每张附图中的个人信息和凭据，图片不会自动遮挡。')
+      const filtered = Outbound.filter(request)
+      if (filtered.count) {
+        request = filtered.request
+        m.sources = m.sources.map((s, i) => ({ ...s, ...request.sources[i] }))
+        ;(m.warnings ??= []).push(
+          '部分文字含疑似密钥或口令。本次发送已隐藏这些文字，请检查后再发送。原始资料仍在本机。',
+        )
       }
-      const job = { space, request, m, parent: active(space)?.id || null, focus: space.focus }
-
+      const masked = filtered.count || m.warnings?.some((w) => /疑似密钥|凭据|口令/.test(w))
+      const job = { space, request, m, parent: active(space)?.id || null, focus: space.focus, pref, single }
       const q = connected ? await ModelClient.quote(request) : null
-      if (!form.isConnected || current() !== space) return
-      confirmPreview(job, q)
-      return
+      if (!stillHere()) return
+      if (preview || masked || !q || !enoughForRequest(q)) return confirmPreview(job, q)
+      return start({ ...job, ticket: q.ticket })
     } catch (err) {
       if (form.isConnected && current() === space) complain(err.message)
       else toast(err.message)
     } finally {
+      preparing = null
       go.disabled = false
-      go.textContent = space.id
-        ? '生成下一步　→'
-        : space.mode === 'experiment'
-          ? '生成交互实验　→'
-          : '开始研习　→'
+      go.textContent = launchText(space)
+      form.inert = running?.space === space
     }
+  }
+  function enoughForRequest(q) {
+    return (
+      (q.available === null && q.session?.limit === null) ||
+      (Number.isFinite(q.available) && q.available >= q.quote.cnyUpper)
+    )
   }
   function confirmPreview(job, quote) {
     const { m, request, space } = job
-    const enough = !quote || quote.available >= quote.quote.cnyUpper
+    const enough = !quote || enoughForRequest(quote)
     const chars = m.sources.reduce((n, p) => n + p.text.length, 0)
     const picked = new Set(m.sources.map((x) => x.sourceId))
     const omitted = space.selection.filter((x) => !picked.has(x.id))
@@ -509,22 +673,25 @@ const Studio = (() => {
       `<section class="send-preview">
     <h3>${esc(modelName(request.model))}　· api.deepseek.com</h3>
     <p>确认后会将下方内容与教学指令一起发送给 DeepSeek。文件保存在本机，只附上列出的文字和图片。</p>
-    <div class="result">${m.full ? '选中页全文' : '按问题检索的片段'} · ${chars} 字 / 材料共 ${m.size} 字 · ${m.images.length} 张图片
-    ${quote ? `<br>本次预留 ¥${quote.quote.cnyUpper.toFixed(5)} · 可用 ¥${quote.available.toFixed(5)}<p class="sub">保守估算按未缓存输入与最大 ${request.maxTokens} 输出 tokens 计算。仅一次请求，不自动重试。</p>` : '<p class="sub">设置自己的 DeepSeek 密钥后可查看本次预估费用。</p>'}</div>
-    ${!enough ? '<p class="danger">剩余预算不足。请缩小资料范围或降低本轮输出上限。</p>' : ''}
+    <div class="result">${m.full ? '所选资料' : '本次采用的片段'} · ${chars} 字 · ${m.images.length} 张图片
+    ${quote ? `<br>本次费用最多按 ¥${quote.quote.cnyUpper.toFixed(5)} 预留，按实际用量结算。` : '<p class="sub">尚未连接。查看内容不会产生费用。</p>'}</div>
+    ${!enough ? '<p class="danger">本次会话可用金额不足。请检查用量或减少本次使用的资料。</p>' : ''}
     ${m.warnings?.map((t) => `<p class="src-warning">${esc(t)}</p>`).join('') || ''}
     ${omitted.length ? `<p class="danger">未检索到以下资料的匹配片段：${esc(omitted.map((x) => data.docs.find((d) => d.id === x.id)?.title).join('、'))}</p>` : ''}
     <details open><summary>我的问题与学习基础</summary><p class="note">${esc(request.question + '\n' + request.profile)}</p></details>
     ${quote?.evidence ? `<details><summary>本机表格识别与数值依据</summary><pre class="source-text">${esc(quote.evidence)}</pre></details>` : ''}
     ${request.memory ? `<details><summary>历史与当前实验 · ${request.memory.length} 字</summary><pre class="source-text">${esc(request.memory)}</pre></details>` : ''}
     ${m.sources.map((p, i) => `<details ${i === 0 || p.image ? 'open' : ''}><summary>${esc(p.id + ' · ' + p.label)} ${p.image ? '附图' : p.text.length + ' 字'}</summary>${p.image ? `<img src="${m.images[m.sources.slice(0, i).filter((x) => x.image).length]}" alt="${esc(p.label)}">` : `<pre class="source-text">${esc(p.text)}</pre>`}</details>`).join('')}
-    <div class="actions"> <button class="btn primary" id="confirm-gen">${!quote ? '设置 DeepSeek 并查看费用' : enough ? '确认付费并发送一次' : '管理会话预算'}</button>${button('返回修改', 'close')}</div></section>`,
+    <div class="actions"><button class="btn primary" id="confirm-gen">${!quote ? '连接并生成' : enough ? '确认付费并发送一次' : '查看 API 用量'}</button>${button('返回修改', 'close')}</div></section>`,
     )
-    $('#confirm-gen').onclick = async () => {
+    $('#confirm-gen').onclick = async (event) => {
+      if (event.currentTarget.disabled) return
+      event.currentTarget.disabled = true
       close()
       try {
-        if (!quote || !enough) await connect(true)
-        else await start({ ...job, ticket: quote.ticket })
+        if (!quote) await reconnect(space, true)
+        else if (!enough) await connect(false)
+        else await start({ ...job, ticket: quote.ticket, single: true })
       } catch (e) {
         complain(e.message)
       }
@@ -554,8 +721,22 @@ const Studio = (() => {
         '<div class="result">另一个版本正在生成，完成后会添加到历程。' + cmd('abort', '停止') + '</div>'
       return
     }
-    panel.innerHTML = `<section class="card generation"><div class="row"><div><h2>${esc(modelName(job.request.model))} 正在生成</h2><div class="sub" id="stream-count" role="status">正在读取资料，请保持标签页打开…</div></div>${cmd('abort', '停止')}</div><div class="meter"><b></b></div><p class="sub">下面是已接收的段落，完成校验后保存为新版本。</p></section><div class="stack lessons"></div>`
+    const coverage = job.m?.sources?.length
+      ? '已选用 ' +
+        job.m.sources.length +
+        ' 段资料' +
+        (job.m.images?.length ? '，含 ' + job.m.images.length + ' 张图' : '') +
+        '。'
+      : ''
+    const status = job.request.wholeLesson
+      ? '正在准备整节课'
+      : job.request.kind === 'experiment'
+        ? '正在设计实验'
+        : '正在整理讲解'
+    panel.innerHTML = `<section class="card generation"><div class="row"><div><h2>${status}</h2><div class="sub" id="stream-count" role="status">${coverage}请保持页面打开…</div></div>${cmd('abort', '停止')}</div><div class="meter"><b></b></div><p class="sub">${esc(modelName(job.request.model))} · 可以先阅读已完成的部分，结束后自动保存。</p></section><div class="stack lessons"></div>`
     form.inert = true
+    if (job.request.wholeLesson && $('#composer')) $('#composer').hidden = true
+    if (job.repairing) repairStatus(job)
     job.partial.forEach((b, i) => addPreview(job, b, i))
   }
   // A first run replaces the draft object before the storage transaction
@@ -588,22 +769,168 @@ const Studio = (() => {
     } catch {
       // Keep the in-memory lesson accessible even if a storage operation fails.
     }
-    if (!running && visible(view) && spaceBy(job.space.id) === job.space && job.space.active === runId)
-      navigate('studio/' + job.space.id + '/' + runId)
-    else if (stored) toast('已将新内容保存在“我的研习”。')
+    if (!running && visible(view) && spaceBy(job.space.id) === job.space && job.space.active === runId) {
+      if (job.keepDraft) {
+        render()
+        const panel = $('#live')
+        if (panel) {
+          panel.innerHTML =
+            '<div class="result">已停止修正。<a href="#studio/' +
+            esc(job.space.id) +
+            '/' +
+            esc(runId) +
+            '">查看保留的讲义</a></div>'
+          panel.scrollIntoView({ block: 'nearest' })
+        }
+      } else navigate('studio/' + job.space.id + '/' + runId)
+    } else if (stored) toast('已将新内容保存在“我的研习”。')
     if (!stored) toast('新研习还未保存。请在刷新或关闭前导出当前副本。')
   }
   function generationFailed(job, error) {
     const message = job.controller.signal.aborted
-      ? '已停止。原材料与上一版内容均已保留。' + '中止前的生成可能已计费，用量未确认时仍将预留本轮预算。'
+      ? '已停止。原资料和上次的内容已保留，中止前的用量可能已计费。'
       : error?.message || '研习生成失败。请核对输入后再试。'
     if (!release(job)) return toast(message)
     render()
     complain(message)
   }
+  function repairStatus(job) {
+    if (!visible(job.view) || !job.view.origin) return
+    const heading = $('#live .generation h2')
+    if (heading) heading.textContent = '正在修正本节讲义'
+    const status = $('#stream-count')
+    if (status) status.textContent = job.repairing
+  }
+  function repairAccepted(first, next) {
+    if (next.assessmentIssues?.length || next.missing?.length) return false
+    const had = (l, k) => l.blocks.some((b) => b.kind === k)
+    if (had(first, 'plot') && !had(next, 'plot')) return false
+    if (first.blocks.some((b) => b.refs?.length) && !next.blocks.some((b) => b.refs?.length)) return false
+    return next.blocks.some((b) => b.kind !== 'check')
+  }
+  function combinedUsage(first, second) {
+    if (!second?.usage) return first
+    return {
+      ...first,
+      cny: Math.round(((first.cny || 0) + (second.cny || 0)) * 1e6) / 1e6,
+      usage: {
+        input: first.usage.input + second.usage.input,
+        output: first.usage.output + second.usage.output,
+      },
+      requests: 2,
+    }
+  }
+  // A deliberate one-call preview, a follow-up, or a classroom the student
+  // has left never authorizes another request. Only validated local issues
+  // can trigger a correction, with its own price check and single-use ticket.
+  function canRepair(job) {
+    return (
+      !locked &&
+      !job.controller.signal.aborted &&
+      visible(job.view) &&
+      job.view.origin &&
+      current() === job.space &&
+      running === job &&
+      data.model === job.request.model
+    )
+  }
+  // A corrupt document has no usable first draft. Keep strict JSON parsing
+  // and never resubmit network, authentication, billing or cancellation errors.
+  async function retryDocument(job, error) {
+    const { request, controller } = job
+    if (
+      error.code !== 'lesson_format' ||
+      !error.metadata ||
+      !error.session?.expires ||
+      !request.wholeLesson ||
+      job.single ||
+      request.repairNotes ||
+      !canRepair(job)
+    )
+      throw error
+    const retry = {
+      ...request,
+      repairNotes: [
+        '上次没有完整可读的讲义。精简重复文字，保持必要推导和练习，使用严格 JSON。公式优先用 Unicode，检查所有反斜杠与引号的转义。',
+      ],
+    }
+    const q = await ModelClient.quote(retry)
+    if (!canRepair(job) || error.session.expires !== q.session?.expires || !enoughForRequest(q)) throw error
+    job.repairing = '讲义格式不完整，正在请 DeepSeek 重写一次。两次均按用量计费。'
+    job.partial = []
+    job.preview.ui = {}
+    job.view.panel.querySelector?.('.lessons')?.replaceChildren()
+    repairStatus(job)
+    const next = await ModelClient.generate(retry, q.ticket, controller.signal, () => {})
+    if (controller.signal.aborted) throw Error('已停止重写讲义。')
+    return { ...next, metadata: combinedUsage(error.metadata, next.metadata) }
+  }
+  async function repairLesson(job, first) {
+    const { request, controller } = job
+    const issues = first.lesson.assessmentIssues
+    if (!request.wholeLesson || job.single || request.repairNotes || !Array.isArray(issues) || !issues.length)
+      return first
+    const notes = [
+      ...new Set(
+        issues
+          .filter((s) => typeof s === 'string')
+          .map((s) =>
+            Outbound.redact(s)
+              .replace(/[\u0000-\u001f]+/g, ' ')
+              .trim()
+              .slice(0, 360),
+          )
+          .filter(Boolean),
+      ),
+    ].slice(0, 10)
+    if (!notes.length) return first
+    const eligible = () => canRepair(job)
+    const keep = (reason, metadata) => {
+      if (controller.signal.aborted) job.keepDraft = true
+      first.lesson.warnings.push(reason)
+      return { ...first, metadata: combinedUsage(first.metadata, metadata) }
+    }
+    if (!eligible()) return keep('已保留本次讲义，未额外调用模型。')
+    let submitted = false
+    try {
+      const retry = { ...request, repairNotes: notes }
+      job.repairing = '部分内容未通过核验。正在核对修正费用，可以停止并保留首稿。'
+      repairStatus(job)
+      const q = await ModelClient.quote(retry)
+      if (!eligible() || (first.session?.expires && first.session.expires !== q.session?.expires))
+        return keep('已保留本次讲义，未额外调用模型。')
+      if (!enoughForRequest(q)) return keep('本次会话可用金额不足，已保留首稿，未额外调用模型。')
+      job.repairing = '正在额外调用一次 DeepSeek 修正内容，按实际用量计费。停止后保留首稿。'
+      repairStatus(job)
+      submitted = true
+      const revised = await ModelClient.generate(retry, q.ticket, controller.signal, () => {})
+      if (controller.signal.aborted) return keep('已停止修正，保留首稿，两次用量已合计。', revised.metadata)
+      if (!repairAccepted(first.lesson, revised.lesson))
+        return keep('修正稿仍未通过核验，保留首稿，两次用量已合计。', revised.metadata)
+      return { ...revised, metadata: combinedUsage(first.metadata, revised.metadata) }
+    } catch (error) {
+      const charge = error.metadata
+        ? '两次用量已合计。'
+        : submitted
+          ? '修正请求用量未确认，请核对 DeepSeek 账单。'
+          : '未额外调用模型。'
+      return keep(
+        (controller.signal.aborted ? '已停止修正。' : '修正未完成。') + '已保留首稿。' + charge,
+        error.metadata,
+      )
+    }
+  }
   async function start(job) {
-    if (locked || Planner.busy() || running || !$('#live') || current() !== job.space)
-      return complain('当前任务状态已变化，请稍后重新预览。')
+    if (
+      locked ||
+      Planner.busy() ||
+      running ||
+      !$('#live') ||
+      current() !== job.space ||
+      (active(job.space)?.id || null) !== job.parent ||
+      job.request.model !== data.model
+    )
+      return complain('当前任务已变化，请重新开始。')
     const { space, m, request, ticket } = job
     const sources = m.sources.map(({ id, sourceId, page, label, text, image }) => ({
       id,
@@ -615,29 +942,51 @@ const Studio = (() => {
     }))
     const parent = job.parent
     const controller = new AbortController()
-    running = Object.assign(job, { controller, preview: { ui: {}, sources }, partial: [] })
+    running = Object.assign(job, {
+      controller,
+      preview: { ui: {}, sources, wholeLesson: request.wholeLesson },
+      partial: [],
+    })
     try {
       showLive(job)
       $('#live').scrollIntoView({ block: 'start' })
-      const ev = await ModelClient.generate(request, ticket, controller.signal, (part) => {
-        if (part.type === 'preview') {
+      const pending = ModelClient.generate(request, ticket, controller.signal, (part) => {
+        if (request.wholeLesson && part.type === 'preview' && part.block.kind === 'check') return
+        if (
+          part.type === 'preview' &&
+          (request.inlineExperiments || !['plot', 'flow'].includes(part.block.kind))
+        ) {
           job.partial.push(part.block)
           addPreview(job, part.block, job.partial.length - 1)
         }
         if (!$('#stream-count') || current() !== space) return
         if (part.type === 'progress')
-          $('#stream-count').textContent =
-            '已接收 ' + part.chars + ' 个字符 · 完成 ' + job.partial.length + ' 个部分'
+          $('#stream-count').textContent = job.partial.length
+            ? '已完成 ' + job.partial.length + ' 段，正在继续讲解…'
+            : '正在阅读和分析，请保持页面打开…'
         if (part.type === 'repair') $('#stream-count').textContent = part.message
       })
+      const ev = await pending.then(
+        (first) => repairLesson(job, first),
+        (error) => retryDocument(job, error),
+      )
       const tracked = StudyBook.fromPreview(job.partial, job.preview.ui, ev.lesson.blocks)
+      const coverage = (m.warnings || []).filter((w) =>
+        /未发送|未参与|节选|未纳入|超出|截取|覆盖范围/.test(w),
+      )
+      if (coverage.length)
+        ev.lesson.warnings.push(
+          '本次使用了部分资料。' + cut(coverage[0].replace('下方预览', '课后资料'), 250),
+        )
       const run = {
         id: uid(),
         at: new Date().toISOString(),
         parent: parent || null,
         focus: job.focus ?? null,
         question: request.question,
-        profile: request.profile,
+        profile: request.profile.slice(0, 500),
+        wholeLesson: request.wholeLesson,
+        inlineExperiments: request.inlineExperiments,
         memory: request.memory,
         sources,
         lesson: ev.lesson,
@@ -647,12 +996,18 @@ const Studio = (() => {
       const firstRun = !space.id,
         viewing = visible(job.view) && job.view.origin && (active(space)?.id || null) === parent
       if (firstRun) {
-        Object.assign(space, { id: uid(), created: run.at, title: run.lesson.title, runs: [] })
+        Object.assign(space, {
+          id: uid(),
+          created: run.at,
+          title: run.lesson.title,
+          runs: [],
+          preferences: job.pref,
+        })
         data.spaces.unshift(space)
         const kind = space.mode === 'experiment' ? 'labComposer' : 'composer'
         data[kind] = { ...empty(), mode: space.mode || 'study', drafts: space.drafts || [] }
         delete space.drafts
-        if (data.rememberProfile) data[kind].profile = space.profile
+        if (data.rememberProfile && !space.course && !space.slotId) data[kind].profile = space.profile
       }
       space.runs.push(run)
       if (firstRun || viewing || space.active === parent) {
@@ -727,13 +1082,13 @@ const Studio = (() => {
           data.model = value
           progress(form)
         } else if (name === 'context') s.context = checked
-        else if (name === 'limit') s.limit = Number(value)
+        else if (name === 'inlineExperiments') data.inlineExperiments = checked
         else if (name === 'prior') s.prior = value
         else if (name === 'keep-profile') data.rememberProfile = checked
-        else if (['scope', 'profile', 'question'].includes(name)) s[name] = value
+        else if (['profile', 'preferences', 'question'].includes(name)) s[name] = value
         else return
         persist(
-          ['scope', 'context', 'limit', 'model', 'prior', 'keep-profile'].includes(name)
+          ['inlineExperiments', 'context', 'model', 'prior', 'keep-profile'].includes(name)
             ? undefined
             : 'draft',
         )
@@ -744,6 +1099,20 @@ const Studio = (() => {
       if (running?.space === s) showLive(running)
       if ($('#room')) {
         const r = active(s)
+        const room = $('#room')
+        const finishMotion = (e) => {
+          if (e.target.closest('.interactive')) flush()
+        }
+        room.addEventListener('change', flush)
+        room.addEventListener('focusout', flush)
+        room.addEventListener('pointerup', finishMotion)
+        room.addEventListener('keyup', finishMotion)
+        cleanups.push(() => {
+          room.removeEventListener('change', flush)
+          room.removeEventListener('focusout', flush)
+          room.removeEventListener('pointerup', finishMotion)
+          room.removeEventListener('keyup', finishMotion)
+        })
         $('#room-note').oninput = (e) => {
           r.note = e.target.value
           r.notedAt = new Date().toISOString()
@@ -840,6 +1209,16 @@ const Studio = (() => {
         r = active(s)
       if (a === 'connect') return await connect(false)
       if (a === 'preview') return prepare(true)
+      if (a === 'planned') {
+        if (running || preparing || control.disabled) return
+        const { date, slot } = control.dataset
+        control.disabled = true
+        try {
+          return await Planner.learnSlot(date, slot)
+        } finally {
+          control.disabled = false
+        }
+      }
       if (a === 'abort') return running?.controller.abort()
       if (a === 'unfocus') {
         delete s.focus
@@ -848,6 +1227,8 @@ const Studio = (() => {
         return
       }
       if (a === 'source') return Sources.reference(r, b)
+      if (a === 'sheet')
+        return AtlasView.showRoomSheet(AtlasView.roomSheet(s, Reflection.find(data.planner, s)))
       if (a === 'next') {
         delete s.focus
         return follow(s, null, r.lesson.next[b].prompt)
@@ -914,6 +1295,7 @@ const Studio = (() => {
     view,
     review,
     library,
+    beginLesson,
     connect,
     mount,
     unmount,
@@ -922,6 +1304,6 @@ const Studio = (() => {
     empty,
     activity,
     buildMemory,
-    busy: (s) => !!running && (!s || running.space === s),
+    busy: (s) => !!(running || preparing) && (!s || running?.space === s || preparing === s),
   }
 })()

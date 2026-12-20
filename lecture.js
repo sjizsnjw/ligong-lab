@@ -28,7 +28,9 @@ async function exportLesson(space, run, returnOnly = false) {
     model: run.metadata.model,
   }
   const [styles, scripts, fontCss] = await Promise.all([
-    Promise.all(['style.css', 'study.css', 'studio.css', 'scene.css', 'flow.css'].map(read)),
+    Promise.all(
+      ['style.css', 'study.css', 'studio.css', 'scene.css', 'flow.css', 'lesson-flow.css'].map(read),
+    ),
     Promise.all(
       [
         'vendor/katex/katex.min.js',

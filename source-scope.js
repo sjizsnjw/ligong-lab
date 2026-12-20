@@ -4,6 +4,17 @@
   'use strict'
   const hidePictures =
     /(?:不(?:要|用|必|需|需要|允许|可以|想|希望|愿意|想要|方便|打算)?|别|禁止|取消)(?:发送|上传|附加|附上|附带|发|传|附|带|包含|加入|选用|用|使用)(?:任何|所有|全部)?(?:原图|图像|照片|扫描图|图片|插图|附图|图页|图\b)|(?:仅|只)(?:使用|选用|用|发|发送|看|读|读取)(?:纯)?(?:文字|文本)(?:层|内容)?|text\s*only|no\s+images?\b/i
+  const imageOnlyControl =
+    /(?:原图|图片|图像|照片|相片|插图|附图|截图|扫描件|扫描图|扫描页)(?:一律|都|全部|均)?(?:请勿|禁止|严禁|不(?:要|许|能|可|可以|必|用|允许)?|别|勿)(?:再|往云端|向模型|给模型)?(?:上传|发送|传|发|附|提供|分享|外传)|(?:只|仅)(?:可以|能|可|允许)?(?:传|发|上传|发送|提交|提供|使用|读取|看|读|允许发送|解析)(?:提取的|纯)?(?:文本|文字)|(?:请勿|严禁|禁止|不要|不许|不允许|不需要|关闭|取消|别|不)(?:再|向云端|给模型)?(?:发送|上传|发|传|附上|附加|附|使用|提供|带上)?(?:任何|全部|所有)?(?:原图|图像|照片|扫描图|照片|插图|图片|附图|截图|相片|扫描件|扫描页|原图片)/
+  function picturesAllowed(value) {
+    const source = String(value || '')
+    const compact = source.replace(/\s+/g, '')
+    return (
+      !hidePictures.test(compact) &&
+      !imageOnlyControl.test(compact) &&
+      !/(?:text\s+only|no\s+images?)\b/i.test(source)
+    )
+  }
   const section =
     /(?:第\s*(?:[0-9零〇一二两三四五六七八九十百千]{1,7})|[pP]\.?\s*\d|(?:[零一二两三四五六七八九十百千〇\d]+)(?:页|张幻灯片)|尾页|末页|首页|最后一页|前.{1,5}页|pages?\s*\d)/i
   const omission =
@@ -25,9 +36,9 @@
       .normalize('NFKC')
       .replace(/[ \t　]+/g, ' ')
       .trim()
-    const compact = text.replace(/ /g, '').replace(hidePictures, '')
+    const compact = text.replace(/ /g, '').replace(hidePictures, '').replace(imageOnlyControl, '')
     const at = compact.search(section)
-    const omit = omission.exec(compact) || omission.exec(text)
+    const omit = omission.exec(compact) || (picturesAllowed(text) && omission.exec(text))
     const confidential =
       /(?:有|包含|是|涉及|属于|放着|写了|带有|含有|含|保护|泄露)(?:我|我们|本人的?|我的|学生的?)?(?:个人|私密|敏感|真实|私人)?(?:隐私|学号|姓名|电话号码|住址|证件|联系方式|身份证|密钥|口令|密码)|(?:个人隐私|个人信息|隐私页|保密页|敏感信息|请保密|严禁外传|不对外|隐私内容|隐私数据)/.test(
         compact,
@@ -94,11 +105,11 @@
     } = selected.length ? ordered(selected, raw) : { query: raw, docs: selected, tagged: false }
     selected = docs
     if (tagged) warnings.push('按本次所选文件的显示顺序定位资料，请核对文件名及页码。')
-    const clean = source.replace(/[ \t　]+/g, '')
-    const imagesAllowed = !hidePictures.test(clean) && !/(?:text\s+only|no\s+images?)\b/i.test(source)
+    const imagesAllowed = picturesAllowed(source)
     let query = source,
       permitted = selected
-    if (!selected.length) return { refs: new Set(), files: [], missing: [], query, warnings, imagesAllowed }
+    if (!selected.length)
+      return { refs: new Set(), files: [], missing: [], query, warnings, imagesAllowed, hasExclusions: false }
     const clauses = phrases(source)
     const excluded = new Map(),
       include = []
@@ -155,9 +166,9 @@
     } else if (!bound.refs.size) bound.files = permitted
     if (bound.files.length < permitted.length)
       warnings.push('已按本次问题限定资料，其他文件的原文及附图不发送。')
-    return { ...bound, query, warnings, imagesAllowed }
+    return { ...bound, query, warnings, imagesAllowed, hasExclusions: excluded.size > 0 }
   }
-  const api = Object.freeze({ resolve })
+  const api = Object.freeze({ resolve, picturesAllowed })
   if (typeof module !== 'undefined' && module.exports) module.exports = api
   root.SourceScope = api
 })(globalThis)

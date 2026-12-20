@@ -1,11 +1,13 @@
 const Outbound = globalThis.Outbound
-import { complete } from './objectives.js'
-import { graphConstraints, reconcileLesson } from './constraints.js'
-import { groundLesson, groundBlock } from './observations.js'
-import { checkPlots } from './checks.js'
-import { cost } from './deepseek-core.js'
-import { prepare, finalLesson, progressReader } from './lesson.js'
-import { preparePlan, finalPlan } from './plan-model.js'
+import { complete } from './objectives.js?v=598d049df80c7538'
+import { graphConstraints, reconcileLesson } from './constraints.js?v=598d049df80c7538'
+import { groundLesson, groundBlock } from './observations.js?v=598d049df80c7538'
+import { checkPlots } from './checks.js?v=598d049df80c7538'
+import { cost } from './deepseek-core.js?v=598d049df80c7538'
+import { prepare, finalLesson, progressReader } from './lesson.js?v=598d049df80c7538'
+import { preparePlan, finalPlan } from './plan-model.js?v=598d049df80c7538'
+import { prepareCatalog, finalCatalog } from './catalog-model.js?v=598d049df80c7538'
+import { prepareProgram, finalProgram } from './program-model.js?v=598d049df80c7538'
 
 const token = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(32)), (n) => n.toString(16).padStart(2, '0')).join('')
@@ -35,10 +37,18 @@ export function finalizeStudio(request, prepared, result, reconcile) {
   const { content, finish } = result
   const { refs, plan } = prepared
   if (request.kind === 'plan') return { plan: finalPlan(content, refs, finish) }
+  if (request.kind === 'catalog') return { catalog: finalCatalog(content, refs, finish) }
+  if (request.kind === 'program') return { program: finalProgram(content, refs, finish) }
   const lesson = groundLesson(finalLesson(content, refs, finish), plan)
   reconcileLesson(lesson, reconcile ?? graphConstraints(request))
   complete(lesson, request)
-  checkPlots(lesson, request)
+  const plots = checkPlots(lesson, request)
+  if (request.wholeLesson && request.inlineExperiments !== false && plots?.length) {
+    lesson.assessmentIssues = [
+      ...(lesson.assessmentIssues || []),
+      ...plots.map(({ i, why }) => '第 ' + (i + 1) + ' 段图形需要修正。' + why.slice(0, 180)),
+    ].slice(0, 10)
+  }
   return { lesson }
 }
 export function createStudio(infer) {
@@ -83,7 +93,8 @@ export function createStudio(infer) {
         !/^sk-[A-Za-z0-9_-]{12,240}$/.test(input.key)
       )
         invalid('请检查 DeepSeek 密钥格式，密钥应以 sk- 开头。')
-      if (!Number.isFinite(input.limit) || input.limit < 0.01 || input.limit > 100)
+      const metered = input.limit === 'usage'
+      if (!metered && (!Number.isFinite(input.limit) || input.limit < 0.01 || input.limit > 100))
         invalid('请设置 0.01 至 100 元之间的本次会话预算。')
       if (users.size >= 16 && !u) invalid('本机已有过多密钥会话。', 429)
       if (u?.run) invalid('生成中，请先停止当前任务。', 409)
@@ -92,7 +103,7 @@ export function createStudio(infer) {
         id: token(),
         key: input.key,
         expires: Date.now() + hour * 2,
-        limit: round(input.limit),
+        limit: metered ? null : round(input.limit),
         tickets: new Map(),
         requests: 0,
         reserved: 0,
@@ -105,8 +116,16 @@ export function createStudio(infer) {
     if (!u) invalid('请先设置 DeepSeek 临时密钥。密钥会话仅保留两小时。', 401)
     const request = input.request
     if (request?.provider !== undefined && request.provider !== 'deepseek') invalid('本应用只支持 DeepSeek。')
-    const planning = request?.kind === 'plan'
-    const prepared = planning ? preparePlan(request) : prepare(request)
+    const planning = ['catalog', 'program', 'plan'].includes(request?.kind)
+    const prepareRequest =
+      request?.kind === 'catalog'
+        ? prepareCatalog
+        : request?.kind === 'program'
+          ? prepareProgram
+          : planning
+            ? preparePlan
+            : prepare
+    const prepared = prepareRequest(request)
     const { args, quote, refs, plan } = prepared
     const evidence = prepared.evidence || plan?.info || ''
     const message = args.messages.at(-1).content
@@ -129,7 +148,7 @@ export function createStudio(infer) {
     expire()
     if (users.get(id) !== u) invalid('密钥会话已结束，请重新设置。', 401)
     if (signal?.aborted) invalid('已停止生成。', 499)
-    const balance = () => round(u.limit - u.spent - u.reserved)
+    const balance = () => (u.limit === null ? null : round(u.limit - u.spent - u.reserved))
     if (path === 'quote') {
       const ticket = token()
       if (u.tickets.size >= 8) u.tickets.delete(u.tickets.keys().next().value)
@@ -139,7 +158,8 @@ export function createStudio(infer) {
     if (ticketData.expires <= Date.now() || ticketData.digest !== fingerprint)
       invalid('材料或请求已变更，请重新预览并确认发送。', 409)
     if (u.run) invalid('本会话已有生成任务。', 429)
-    if (quote.cnyUpper > balance()) invalid('保守预估超出会话剩余预算。请减少发送的材料或输出长度。', 402)
+    if (u.limit !== null && quote.cnyUpper > balance())
+      invalid('本次预估已超出当前会话设置的额度。请检查用量。', 402)
     const reconcile = planning ? null : graphConstraints(request)
     const run = new AbortController()
     u.run = run
@@ -167,6 +187,9 @@ export function createStudio(infer) {
     } catch (err) {
       emit({
         type: 'error',
+        ...(['catalog_length', 'program_incomplete', 'lesson_format'].includes(err.code)
+          ? { code: err.code }
+          : {}),
         message: err.status ? err.message : '生成失败，原始资料与已完成内容仍然保留。',
         metadata,
         session: info(u),

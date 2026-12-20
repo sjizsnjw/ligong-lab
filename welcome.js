@@ -3,7 +3,10 @@ const Welcome = (() => {
   const steps = ['time', 'courses', 'preferences']
   const headings = ['时间安排', '课程与资料', '学习偏好']
   const weekday = '日一二三四五六'
-  const target = () => (data.planner.targetDate >= localDay() ? data.planner.targetDate : localDay())
+  const target = () =>
+    data.planner.targetDate >= localDay()
+      ? data.planner.targetDate
+      : Program.startDate(data.planner.profile, localDay())
   function dial(now) {
     const angle = (now.getHours() * 60 + now.getMinutes()) / 4
     const marks = Array.from({ length: 96 }, (_, i) => {
@@ -43,9 +46,9 @@ const Welcome = (() => {
     const date = now.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })
     const cta = has ? '打开每日计划' : started ? '继续私人定制' : '开始私人定制'
     return `<div class="welcome-page"><section class="start-hero">
-    <div class="start-copy"><div class="start-kicker"><i></i>${esc(date)}　·　理工研习室 V1.0</div>
+    <div class="start-copy"><div class="start-kicker"><i></i>${esc(date)}　·　理工研习室 V2.0</div>
     <h1>让学习计划<br>跟上<span>你的节奏</span></h1>
-    <p>告诉我你什么时候有空、想学什么。我会把课程和资料排进今天的空档，再根据你实际完成的内容，调整明天的安排。</p>
+    <p>告诉我什么时候有空、打算多久学完。上传讲义，我会把每一章排进课表，陪你从一道题学到能独立解题。</p>
     <div class="start-buttons"><a id="begin" class="btn start-link" href="${has ? '#' + openPlan() : '#custom/' + (started ? p.step : 'time')}">${cta} <span>→</span></a>
     ${has ? '<a class="start-alt" href="#custom/time">修改私人定制</a>' : data.spaces.length ? '<a class="start-alt" href="#studio">回到已有研习</a>' : ''}</div>
     </div><div class="dial-wrap">${dial(now)}</div>
@@ -53,32 +56,37 @@ const Welcome = (() => {
     <div class="welcome-flow">${[
       ['clock', '说说你的日常', '上传课表、作息表，或直接写下什么时候可以学习、什么时候要留给自己。'],
       ['book', '让资料变成课程', '用自己的话描述目标。上传讲义后，DeepSeek 会从中整理章节、知识点和公式。'],
-      ['wave', '每天按进度调整', '从计划表进入研习和实验。哪怕只完成一半，也可以直接写下卡在哪里。'],
+      [
+        'wave',
+        '每天按进度调整',
+        '点开课表就能听讲、动手实验、独立做题。写下卡在哪里，接下来的课就能跟着调整。',
+      ],
     ]
       .map(
         ([icon, h, p], i) =>
           `<article><span class="step-icon">${ico(icon)}</span><div><small>0${i + 1}</small><h2>${h}</h2><p>${p}</p></div></article>`,
       )
       .join('')}</div>
-    <div class="intro-footer"><span>原始资料与学习记录保存在当前浏览器。使用自己的 DeepSeek API，发送前可查看内容和费用。</span><div class="actions">${ModelClient.web ? '<button type="button" class="btn plain" data-act="phone-help">手机使用</button>' : ''}<button type="button" class="btn plain" data-act="import">导入备份</button><a class="btn plain" href="#today">进入个人空间 →</a></div></div>
+    <div class="intro-footer"><span>原始资料与学习记录保存在当前浏览器。生成内容时使用你的 DeepSeek API，按实际调用计费。</span><div class="actions">${ModelClient.web ? '<button type="button" class="btn plain" data-act="phone-help">手机使用</button>' : ''}<button type="button" class="btn plain" data-act="import">导入备份</button><a class="btn plain" href="#today">进入个人空间 →</a></div></div>
    </div>`
   }
   const short = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s)
-  const duration = () =>
-    `<div class="choice-line"><label>每天最多学习 <span>选填</span><div class="num-input"><input aria-label="每天最多学习多少分钟" id="max-minutes" type="number" min="0" max="1440" step="1" placeholder="不限" value="${data.planner.profile.maxMinutes ?? ''}"><span>分钟</span></div></label></div>`
-  function timeSourceOption(m) {
-    if (m !== data.planner.profile.calendar) return ''
-    const files = m.selection.filter(
-      (t) => !data.docs.some((d) => d.id === t.id && d.meta?.kind === 'calendar'),
+  const period = () =>
+    Program.horizon(data.planner.profile, target(), data.planner.profile.planDays, localDay())
+  const periodLabel = () => {
+    const t = period()
+    return (
+      t.start.slice(5).replace('-', '/') + ' — ' + t.end.slice(5).replace('-', '/') + '　·　' + t.days + ' 天'
     )
-    if (!files.length) return ''
-    const dated = files.some((v) => v.pickedOn && v.pickedOn !== localDay())
-    return `<label class="tick"><input name="calendar-read" type="checkbox" ${m.readTimes !== false ? 'checked' : ''}>在本机核对附件里的文字时段</label>
-      <small>课表中明确的占用会从可学时间中扣除。若分列有误，可以关闭核对。已选附件仍会出现在发送预览中。</small>
-      ${dated ? '<button type="button" class="btn plain" id="reanchor-calendar">按今天重新理解附件中的相对日期</button>' : ''}`
   }
-  const scope = (m) =>
-    `<details class="source-scope"><summary>资料范围</summary><label class="tick"><input type="checkbox" name="whole" ${m.scope === 'full' ? 'checked' : ''}>发送所有选中页的文字</label><small>默认按篇幅和需求选段。点文件名可限制页码、附上原图。扫描版 PDF 可选择需要识别的图片页。</small>${timeSourceOption(m)}</details>`
+  function calendarNote(m) {
+    if (
+      m !== data.planner.profile.calendar ||
+      !m.selection.some((v) => v.pickedOn && v.pickedOn !== localDay())
+    )
+      return ''
+    return '<button type="button" class="btn plain" id="reanchor-calendar">附件中的相对日期改为按今天理解</button>'
+  }
   function exactWindows(p) {
     return p.windows
       .map(
@@ -89,7 +97,7 @@ const Welcome = (() => {
   }
   const fileDescription = (step) =>
     step === 'time'
-      ? '支持课表截图、PDF、Excel 和 ICS 日历。时间图会标出能识别的时段，附图由 DeepSeek 分析。'
+      ? '支持课表截图、PDF、Excel 和 ICS 日历。也可以只写作息。'
       : '支持照片、PDF、Word、课件、电子表格、笔记和代码。'
   function stage(number, p) {
     const k = steps[number]
@@ -97,12 +105,12 @@ const Welcome = (() => {
     const title = ['一天里，哪些时间留给学习？', '最近想学什么？', '怎样学更适合你？'][number]
     const hint = [
       '写下你的作息和空档，或直接上传课表。两种方式可以一起用。',
-      '课程不限专业。可以说说目标、目前的进度，或直接上传教材让我整理。',
+      '说说要学的内容、进度和期限，也可以直接上传教材。',
       '告诉我不想被打扰的时间、喜欢的学习方法，以及最近的状态。',
     ][number]
     const ph = [
       '比如，周一到周五上午有课，下午两点到五点有空。周三要去实验室，晚上十点后不学习。',
-      '比如，我想从零开始学机械设计，先弄懂齿轮传动。另外还要准备下周的大学物理考试。',
+      '比如，我想用 7 天复习完两门课，机械设计从齿轮传动开始，大学物理多练计算题。',
       '比如，午饭后想休息到两点。先让我动手试，再讲推导。学半小时后休息十分钟，不要把空档排满。',
     ][number]
     const m = number === 0 ? p.calendar : p.materials
@@ -111,32 +119,38 @@ const Welcome = (() => {
    <div class="stage-overline">${ico(['clock', 'book', 'settings'][number])} ${headings[number]}</div>
    <h1>${title}</h1><p class="stage-lede">${hint}</p>
    <label class="plain-request"><span>${['我的作息', '学习目标', '我的偏好（选填）'][number]}</span>
-    <textarea name="${name}" id="profile-text" rows="4" maxlength="12000" placeholder="${ph}">${esc(p[name])}</textarea></label>
+    <textarea name="${name}" id="profile-text" rows="4" maxlength="30000" placeholder="${ph}">${esc(p[name])}</textarea></label>
    <div class="relative-date" hidden></div>
    ${number !== 1 ? `<div id="time-readings">${timingHint()}</div>` : ''}${number === 1 ? `<div class="subject-shortcuts"><small>也可以点选</small>${optional.map((s) => `<button type="button" data-subject="${s}">＋ ${s}</button>`).join('')}</div>` : ''}
-   ${number !== 2 ? `<div class="intake ${k}">${Sources.panel(m).replace('上传资料', number === 0 ? '上传课表或作息表' : '上传课程资料')}<p class="source-help">${fileDescription(k)}</p>${m.selection.length ? scope(m) : ''}</div>` : ''}
+   ${number !== 2 ? `<div class="intake ${k}">${Sources.panel(m).replace('上传资料', number === 0 ? '上传课表或作息表' : '上传课程资料')}<p class="source-help">${fileDescription(k)}</p>${calendarNote(m)}</div>` : ''}
    ${
      number === 0
-       ? `<details id="week-mobile" hidden><summary>查看近期时间图</summary><div class="mobile-week-content"></div></details><details class="exact-hours" ${p.windows.length ? 'open' : ''}><summary>指定确切时段 <small>选填</small></summary><p class="sub">需要严格遵守的时间可以单独标出。跨午夜的安排可以写在上方。</p>
-    <div class="exact-controls">
-    <select id="window-mode" aria-label="时段用途"><option value="blocked">不学习</option><option value="available">可学习</option></select>
-    <select id="window-repeat" aria-label="适用日期"><option value="all">每天</option><option value="${localDay()}">仅今天</option><option value="${Strategy.shift(localDay(), 1)}">仅明天</option>${[1, 2, 3, 4, 5, 6, 0].map((i) => `<option value="${i}">周${weekday[i]}</option>`).join('')}</select>
-    <input type="time" id="window-from" aria-label="开始时间"><span>到</span><input type="time" id="window-until" aria-label="结束时间"><button class="btn" type="button" id="add-window">添加时段</button></div>
-    <div id="exact-list">${exactWindows(p)}</div></details>`
+       ? `<details id="week-mobile" hidden><summary>查看近期时间图</summary><div class="mobile-week-content"></div></details><div id="exact-list">${exactWindows(p)}</div>`
        : ''
    }
    ${
      number === 2
-       ? `<div class="final-options">${duration()}<label>计划日期<input type="date" id="target-date" max="9999-12-20" value="${target()}" min="${localDay()}"></label></div>
-   <details class="cloud-options"><summary>复盘范围与生成设置</summary>${cloudOptions(p)}</details>`
+       ? `<section class="period-picker">
+   <div class="period-summary">${ico('calendar')}<span>课程表<small id="period-reason">${esc(period().reason)}</small></span><b id="period-label">${esc(periodLabel())}</b></div>
+   <details class="period-edit"><summary>调整日期</summary><div class="actions">
+     <label>开始日期<input type="date" id="target-date" max="9999-09-30" value="${target()}" min="${localDay()}" required></label>
+     <label>连续天数<input type="number" id="period-days" inputmode="numeric" min="1" max="90" step="1" placeholder="${period().days}" value="${p.planDays || ''}"></label>
+     <button id="reset-period" type="button" class="btn plain">按文字自动确定</button>
+   </div></details>
+   ${p.maxMinutes != null ? `<button id="remove-minute-limit" type="button" class="exact-pill">保留旧设置 · 每日最多 ${p.maxMinutes} 分钟　×</button>` : ''}
+   </section>
+   ${cloudOptions(p, true)}`
        : ''
    }
   </div>`
   }
-  function cloudOptions(p) {
-    return `<label class="tick"><input name="include-learning" type="checkbox" ${p.includeLearning ? 'checked' : ''}>参考个人研习、错题、实验预测方向与复习日期</label>
-   <div class="actions"><label>云端模型<select name="model">${ModelClient.options.map(([m, name]) => `<option value="${m}" ${m === data.model ? 'selected' : ''}>${name}</option>`).join('')}</select></label><label>输出上限<select name="maxTokens">${[4000, 7000, 10000, 16000].map((t) => `<option value="${t}" ${p.maxTokens === t ? 'selected' : ''}>${t} tokens</option>`).join('')}</select></label></div>
-   <p class="sub">只发送预览中列出的材料和近期学习记录。每轮单独确认。</p>`
+  function cloudOptions(p, custom = false) {
+    return `<div class="course-options">
+    <div class="course-options-row"><label>云端模型<select name="model">${ModelClient.options.map(([m, name]) => `<option value="${m}" ${m === data.model ? 'selected' : ''}>${name}</option>`).join('')}</select></label>
+    ${custom ? `<label class="tick"><input name="inline-experiments" id="inline-experiments" type="checkbox" ${data.inlineExperiments !== false ? 'checked' : ''}>课内互动实验</label>` : ''}</div>
+    <label class="tick"><input name="include-learning" type="checkbox" ${p.includeLearning ? 'checked' : ''}>结合近期研习和错题调整课程</label>
+    <small>${custom ? '生成时将作息、目标、偏好和所选资料交给 DeepSeek。' : '将结合已选资料和学习反馈重新排课。'}使用你的 API，按实际调用计费。</small>
+    </div>`
   }
   function timingHint() {
     const p = data.planner.profile
@@ -160,7 +174,7 @@ const Welcome = (() => {
     }
     if (!days.length && !notes.size) return ''
     return `<details class="time-readings"><summary>核对文字中的时间 ${notes.size ? '· 有待确认的描述' : '· 已找到 ' + days.length + ' 天'}</summary>
-    <p class="sub">按本机能识别的文字和指定时段展示。ICS 日历在本机按计划日读取，其他所选资料在最后一步交给 DeepSeek。若有出入，请补充日期和上下午。</p>
+    <p class="sub">这里仅展示已经识别的时间。排课时会结合你的完整描述和附件。</p>
     ${days.join('')}${[...notes].map((t) => `<small>${esc(t)}</small>`).join('')}</details>`
   }
   function recoverSetup() {
@@ -214,11 +228,11 @@ const Welcome = (() => {
    <section class="wizard-frame"><form id="custom-form" data-step="${number}" autocomplete="off">${stage(number, p)}
    <p role="alert" id="plan-error" class="danger"></p>
    <div class="wizard-footer"><a href="${number ? '#custom/' + steps[number - 1] : '#intro'}" class="btn plain">← ${number ? '上一步' : '返回简介'}</a>
-   <button type="submit" class="btn primary" id="step-next">${number === 2 ? '预览并生成计划' : '下一步 · ' + headings[number + 1]}　→</button></div></form>
+   <button type="submit" class="btn primary" id="step-next">${number === 2 ? '生成 ' + period().days + ' 天课程表' : '下一步 · ' + headings[number + 1]}　→</button></div></form>
    <div class="wizard-note">${heroArt()}<div class="wizard-counter">0${number + 1} <span>/ 03</span></div>
     ${number === 0 ? '<h2>从自己的时间出发</h2><p>一份课程表，一段文字，或两者一起。先把能用的时间和想保留的时间说清楚。</p>' : `<h2>已经写下的安排</h2><a class="brief" href="#custom/time"><b>时间安排　↗</b><span>${esc(brief(p.schedule, p.calendar) + (p.windows.length ? '　' + p.windows.length + ' 个指定时段' : '')) || '还未填写'}</span></a>${number === 2 ? `<a class="brief" href="#custom/courses"><b>课程与资料　↗</b><span>${esc(brief(p.courses, p.materials)) || '还未填写'}</span></a>` : ''}`}
     ${number === 0 ? '<section id="week-desktop" hidden></section>' : ''}<div class="wizard-info">${ico('check')}<span id="draft-state" role="status">输入会在当前浏览器保存</span></div></div></section>
-   <div class="wizard-caption">${data.planner.drafts?.length ? '<button class="btn plain" type="button" id="extra-setups">其他定制草稿（' + data.planner.drafts.length + '）</button>' : ''}前两步只在本机整理，最后把三步内容一起交给 DeepSeek。</div><div id="plan-live"></div>
+   <div class="wizard-caption">${data.planner.drafts?.length ? '<button class="btn plain" type="button" id="extra-setups">其他定制草稿（' + data.planner.drafts.length + '）</button>' : ''}前两步仅保存在本机。完成定制后，直接生成课程表。</div><div id="plan-live"></div>
   </div>`
   }
   function validate(p, n) {
@@ -233,7 +247,7 @@ const Welcome = (() => {
       const t = e.target
       if (t.name === 'model') data.model = t.value
       else if (t.name === 'include-learning') p.includeLearning = t.checked
-      else if (t.name === 'maxTokens') p.maxTokens = +t.value
+      else if (t.name === 'inline-experiments') data.inlineExperiments = t.checked
       else return
       save()
     })
@@ -255,20 +269,18 @@ const Welcome = (() => {
     }
     if (n !== 2) {
       Sources.bind(f, m)
-      f.addEventListener('sourcesupdated', () => {
-        const existing = $('.source-scope', f)
-        if (!existing && m.selection.length) $('.intake', f).insertAdjacentHTML('beforeend', scope(m))
-        if (existing && !m.selection.length) existing.remove()
-        else if (existing && n === 0) {
-          const open = existing.open
-          existing.outerHTML = scope(m)
-          if (open) $('.source-scope', f).open = true
-        }
-        changed()
-      })
+      f.addEventListener('sourcesupdated', changed)
     }
     bindOptions(f, p)
     function changed() {
+      if (n === 2) {
+        $('#period-label').textContent = periodLabel()
+        if (document.activeElement !== $('#target-date') && Strategy.dayOK(target()))
+          $('#target-date').value = target()
+        $('#period-reason').textContent = period().reason
+        $('#period-days').placeholder = period().days
+        $('#step-next').textContent = '生成 ' + period().days + ' 天课程表　→'
+      }
       fail('')
       clearTimeout(hintTimer)
       if (n !== 1)
@@ -303,11 +315,10 @@ const Welcome = (() => {
     }
     f.addEventListener('input', (e) => {
       const t = e.target
-      if (t.name === 'whole') m.scope = t.checked ? 'full' : 'auto'
-      else if (t.name === 'calendar-read' && n === 0) m.readTimes = t.checked
-      else if (t.id === 'max-minutes') {
+      if (t.id === 'period-days') {
         if (!t.validity.valid) return
-        p.maxMinutes = t.value === '' ? null : +t.value
+        if (t.value) p.planDays = Number(t.value)
+        else delete p.planDays
       } else if (t.id === 'target-date' && t.validity.valid && Strategy.dayOK(t.value))
         data.planner.targetDate = t.value
       else return
@@ -328,18 +339,16 @@ const Welcome = (() => {
         toast('已按今天重新理解附件中的“今天”和“明天”。')
         changed()
       }
-      if (btn.id === 'add-window') {
-        const start = $('#window-from').value,
-          end = $('#window-until').value,
-          type = $('#window-mode').value,
-          repeat = $('#window-repeat').value
-        if (!start || !end || end <= start) return fail('请选择同一天内有效的起止时间。')
-        if (p.windows.length >= 128) return fail('指定时段数量过多，请合并相邻时段。')
-        if (
-          !p.windows.some((x) => x.type === type && x.repeat === repeat && x.start === start && x.end === end)
-        )
-          p.windows.push({ type, repeat, start, end })
-        $('#exact-list').innerHTML = exactWindows(p)
+      if (btn.id === 'reset-period') {
+        delete p.planDays
+        delete data.planner.targetDate
+        $('#target-date').value = target()
+        $('#period-days').value = ''
+        changed()
+      }
+      if (btn.id === 'remove-minute-limit') {
+        p.maxMinutes = null
+        btn.remove()
         changed()
       }
       if (btn.dataset.removeWindow != null) {
@@ -348,6 +357,13 @@ const Welcome = (() => {
         changed()
       }
     }
+    f.addEventListener(
+      'invalid',
+      (e) => {
+        if (e.target.closest('.period-edit')) e.target.closest('.period-edit').open = true
+      },
+      true,
+    )
     f.onsubmit = async (e) => {
       e.preventDefault()
       if (f.dataset.parsing) return fail('课表或资料正在解析，请稍候。')
@@ -364,7 +380,7 @@ const Welcome = (() => {
           toast(validate(p, i))
           return
         }
-      await start(target())
+      await start(target(), { period: period(), custom: true })
     }
   }
   function relativeDate(el, value, origin, reset) {

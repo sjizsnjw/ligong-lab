@@ -43,7 +43,6 @@ const pages = [
   ['courses', 'book', '我的课程'],
   ['library', 'folder', '个人知识库'],
   ['formulas', 'sigma', '公式手册'],
-  ['sim', 'pulse', '交互仿真'],
   ['studio', 'wave', '我的研习'],
   ['review', 'check', '复习与订正'],
   ['journal', 'bars', '学习记录'],
@@ -83,11 +82,11 @@ function toast(x) {
   session.toast = setTimeout(() => t.classList.remove('on'), 4200)
 }
 const brand = () =>
-    `<a href="#intro" class="brand" aria-label="理工研习室简介"><span class="logo">${ico('orbit')}</span><span><strong>理工研习室</strong><small>V1.0 · 个人学习与实验空间</small></span></a>`
+  `<a href="#intro" class="brand" aria-label="理工研习室简介"><span class="logo">${ico('orbit')}</span><span><strong>理工研习室</strong><small>V2.0 · 个人研习空间</small></span></a>`
 const themeButton = () =>
   `<button class="btn plain" data-act="theme" aria-label="切换主题" title="切换主题">${ico(data.theme === 'dark' ? 'sun' : 'moon')}</button>`
 function shell(page) {
-  const active = page === 'study' ? 'studio' : page
+  const active = ['study', 'sim'].includes(page) ? 'studio' : page
   const simple = page === 'intro' || page === 'custom'
   $('.shell').classList.toggle('simple', simple)
   $('.shell').dataset.page = page
@@ -99,7 +98,7 @@ function shell(page) {
       `<nav aria-label="主要导航">${[
         ['日程', 0, 2],
         ['课程与资料', 2, 5],
-        ['学习与实验', 5, 9],
+        ['研习与复习', 5, 8],
       ]
         .map(([g, a, b]) => '<div class="group">' + g + '</div>' + pages.slice(a, b).map(nav).join(''))
         .join(
@@ -109,8 +108,8 @@ function shell(page) {
   const tools = `<div class="headtools">${page === 'custom' ? '<a class="btn plain" href="#' + (data.planner.days.length ? openPlan() : 'intro') + '">保存并退出</a>' : data.planner.days.length ? '<a class="btn plain" href="#' + openPlan() + '">打开计划</a>' : ''}<button class="btn plain connect" aria-label="DeepSeek 设置" data-room="connect">${ico('nodes')}<span>DeepSeek 设置</span></button>${themeButton()}</div>`
   $('#top').innerHTML = simple
     ? `<div class="intro-bar">${brand()}${tools}</div>`
-    : `<div class="headtools"><button class="btn menu" data-act="menu" aria-label="打开导航">${ico('menu')}</button><span class="headtitle">${esc(label)}</span></div><div class="headtools"><a class="btn plain" href="#study">${ico('plus')}开始研习</a><button class="btn searchBtn" data-act="search" aria-label="全局搜索">${ico('search')}<span>搜索个人空间</span><kbd class="key">Ctrl K</kbd></button>${themeButton()}</div>`
-  document.title = '理工研习室 V1.0' + (simple ? (page === 'custom' ? ' · 私人定制' : '') : ' · ' + label)
+    : `<div class="headtools"><button class="btn menu" data-act="menu" aria-label="打开导航">${ico('menu')}</button><span class="headtitle">${esc(label)}</span></div><div class="headtools"><a class="btn plain" href="#study">${ico('plus')}自由研习</a><button class="btn searchBtn" data-act="search" aria-label="全局搜索">${ico('search')}<span>搜索个人空间</span><kbd class="key">Ctrl K</kbd></button>${themeButton()}</div>`
+  document.title = '理工研习室 V2.0' + (simple ? (page === 'custom' ? ' · 私人定制' : '') : ' · ' + label)
 }
 function render() {
   Studio.unmount()
@@ -228,7 +227,7 @@ async function act(v) {
        <h3>从电脑接着学</h3>
        <p>在原设备的「存储与备份」中导出完整备份，通过自己的安全渠道传到手机。点下方「导入备份」，选择 JSON 或 .ligong 文件合并记录。</p>
        <p class="sub">记录只在当前浏览器中保存，不会自动同步。有些手机的主屏幕入口使用独立存储，建议先添加入口，再导入资料。临时密钥需在当前页面自行填写。</p>
-       <div class="actions">${button('导入备份','import','primary')}${button('存储与备份','settings')}</div></div>`,
+       <div class="actions">${button('导入备份', 'import', 'primary')}${button('存储与备份', 'settings')}</div></div>`,
     )
   if (a === 'import' && (Planner.busy() || Studio.busy())) return toast('请先等当前生成结束，再合并备份。')
   if (a === 'import')

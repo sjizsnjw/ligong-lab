@@ -40,6 +40,7 @@ const StudyBook = (() => {
       (!c.prior || idOK(c.prior)) &&
       string(c.question, 2400) &&
       string(c.profile, 500) &&
+      text(c.preferences, 30000) &&
       ['auto', 'full'].includes(c.scope) &&
       (c.context == null || typeof c.context === 'boolean') &&
       (c.limit == null || [3000, 6000, 10000, 16000].includes(c.limit)) &&
@@ -51,7 +52,7 @@ const StudyBook = (() => {
       (c.drafts == null ||
         (!nested && Array.isArray(c.drafts) && c.drafts.every((v) => demand(v, true) && !v.id && !v.runs))) &&
       unique(c.selection) &&
-      c.selection.length <= 10 &&
+      c.selection.length <= (c.course?50:10) &&
       c.selection.every((v) => text(v.range, 2000) && text(v.pictures, 2000))
     )
   }
@@ -77,6 +78,7 @@ const StudyBook = (() => {
     const keys = [
       'question',
       'profile',
+      'preferences',
       'selection',
       'scope',
       'context',

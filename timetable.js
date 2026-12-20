@@ -39,12 +39,12 @@
 
   const ordinal = '[零〇一二两三四五六七八九十0-9]{1,3}'
   const clock =
-    '(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|夜间|白天)?(?:\\d{1,2}:\\d{2}|' +
+    '(?:凌晨|清晨|早上|上午|中午|午后|下午|傍晚|晚上|晚间|夜间|白天)?(?:\\d{1,2}:\\d{2}|' +
     ordinal +
     '[点时](?:半|整|一刻|三刻|钟|' +
     ordinal +
     '分?)?)'
-  const range = new RegExp('^' + clock + '[-~至到—–→](?:次日|第二天|翌日)?' + clock + '$')
+  const range = new RegExp('^' + clock + '(?:一直)?[-~至到—–→](?:次日|第二天|翌日)?' + clock + '$')
   const period = new RegExp('^第?' + ordinal + '(?:[-~至到、,]' + ordinal + ')?节(?:课)?')
   const weekRule =
     /(?:单双|单|双|奇|偶|奇数|偶数|隔)周|[(\[]([单双奇偶])[)\]]|周次|第?[零〇一二两三四五六七八九十\d]{1,3}(?:[-~到至—–、,][零〇一二两三四五六七八九十\d]{1,3})?周(?![一二三四五六日天])|调课|补课通知|停课/
@@ -57,7 +57,7 @@
         .replace(period, '')
         .replace(/^[:/(]/, '')
         .replace(/\)$/, '')
-    return range.test(text) ? text : ''
+    return range.test(text) || /^(?:全天|全日|一?整天)$/.test(text) ? text : ''
   }
   const singleDay = /^(?:星期|周几|日期|上课日期|上课星期|礼拜|day|date|weekday)$/i
   const time =
@@ -67,9 +67,9 @@
   const activity =
     /^(?:课程|课程名|课程名称|课名|活动|内容|事项|安排|作息|用途|状态|任务|事件|course|activity|subject)$/i
   const skip =
-    /^(?:[-—–~_/\\·.]+|无|空|空白|无课|没课|没有课|无安排|未安排|空课|空堂|空教室|没有安排|无课程|无数据|null|none|n\/a)$/i
+    /^(?:[-—–~_/\\·.]+|无|空|(?:课表)?空白|无课|没课|没有课|无安排|未安排|空课|空堂|空教室|没有安排|无课程|无数据|null|none|n\/a)$/i
   const study =
-    /^(?:可(?:以)?|能|适合|可安排)?(?:自主学习|自由学习|独立学习|学习|早自习|晚自习|自习|自修|自学|复习|预习|可用|有空|空闲|自由时间|自由支配|free|freetime|available|self-?study)(?:时间段|时段|时间)?(?:\((?:图书馆|自习室|宿舍)\))?$/i
+    /^(?:可(?:以)?|能|可安排)?(?:自主学习|自由学习|独立学习|学习|早自习|晚自习|自习|自修|自学|复习|预习|可用|有空|空闲|自由时间|自由支配|free|freetime|available|self-?study)(?:时间段|时段|时间)?(?:\((?:图书馆|自习室|宿舍)\))?$/i
   const dayMarker = /(?:星期|周|礼拜)[一二三四五六日天末]|(?:今|明|后|每)天|工作日|\d{4}[-年/]\d{1,2}[-月/]/
   const hourMarker = /(?:\d{1,2}:\d{2}|[\d一二两三四五六七八九十]点)/
 
@@ -117,6 +117,11 @@
       if (weekRule.test(cell)) return warn('weeks')
       if (!span || hourMarker.test(cell)) return warn('hours')
       if (uncertain.test(cell) || cell.length > 240 || !/[\u3400-\u9fffA-Za-z]/.test(cell))
+        return warn('uncertain')
+      if (
+        /偏爱|偏好|喜欢|习惯|希望|优先|尽量|适合学习/.test(cell) &&
+        !/禁止|不能|不可|别排|不安排|不学习|有课/.test(cell)
+      )
         return warn('uncertain')
       const self = study.test(cell)
       if (

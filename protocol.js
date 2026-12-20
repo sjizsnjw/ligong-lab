@@ -48,6 +48,9 @@
         label: (str(l.label, 80) || str(l.expr ?? l.expression, 80)).trimEnd(),
         expr: expression(l.expr ?? l.expression),
         style: choice(l.style, ['line', 'area', 'stem', 'bars'], 'line'),
+        ...(l.spacing != null && ['stem', 'bars'].includes(l.style)
+          ? { spacing: expression(l.spacing) }
+          : {}),
       }))
     const metrics = arr(s.metrics, 10)
       .map(obj)

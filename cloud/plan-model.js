@@ -1,4 +1,4 @@
-import { estimate } from './deepseek-core.js'
+import { estimate } from './deepseek-core.js?v=598d049df80c7538'
 
 // Build the exact request used for both the preview and a single confirmed plan.
 // No file reads, wall clock, conversation state or model dispatch in this module.

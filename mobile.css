@@ -49,8 +49,8 @@
     min-width: 44px;
   }
 
-  #page .tick input[type='checkbox'],
-  #dialog .tick input[type='checkbox'] {
+  #page .tick input[type='checkbox']:not(#inline-experiments),
+  #dialog .tick input[type='checkbox']:not(#inline-experiments) {
     width: 19px;
     height: 19px;
     margin: 0;

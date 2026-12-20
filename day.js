@@ -29,7 +29,7 @@ const DayView = (() => {
     return `<section class="calendar-strip">
     <div class="calendar-head"><div><small>${date.slice(0, 4)} 年　·　${date === localDay() ? '今天' : date === Strategy.shift(localDay(), 1) ? '明天' : date < localDay() ? '学习回顾' : '计划日'}</small><h1>${dateText(date)}</h1></div>
     <div class="actions">${date !== localDay() ? '<a class="btn" href="#today">回到今天</a>' : ''}<input type="date" value="${date}" id="jump-date" min="1900-01-10" max="9999-12-20" aria-label="查看其他日期"><a href="#custom/time" class="btn plain">${ico('settings')}修改定制</a></div></div>
-    <nav class="week-bar" aria-label="按日期查看计划">
+    <nav class="week-bar" ${get(date)?.period?.end > get(date)?.period?.start ? 'hidden' : ''} aria-label="按日期查看计划">
      <a class="week-move" href="${jump(Strategy.shift(date, -7))}" aria-label="上一周">‹</a>
      ${Array.from({ length: 7 }, (_, i) => {
        const d = Strategy.shift(start, i),
@@ -195,12 +195,41 @@ const DayView = (() => {
     return result
   }
 
+  function lesson(d, s) {
+    const task = checkedSlot(s).exercise
+    const prior = Strategy.previous(planner(), d.date, s, data.spaces)
+    const catalog = planner().catalogs.find((v) => v.id === s.catalog)
+    const meta = [s.chapter, ...(s.related || [])].filter(Boolean).join('、')
+    const question = [
+      '这节课约 ' + length(s) + ' 分钟。' + (meta ? '围绕 ' + trim(meta, 500) + ' 讲授。' : ''),
+      Strategy.lessonPrompt(s, task, 'study', prior),
+    ].join('\n')
+    return {
+      auto: true,
+      course: s.course,
+      chapter: s.chapter,
+      question,
+      mode: 'study',
+      prior: prior?.room,
+      refs: s.refs,
+      slotId: s.id,
+      planDate: d.date,
+      catalog,
+    }
+  }
+  const roomFor = (s) =>
+    data.spaces
+      .filter((x) => x.slotId === s.id && !x.archived && x.mode !== 'experiment')
+      .sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated))[0]
   function slot(d, s) {
     const { exercise: shown, note } = checkedSlot(s)
     const isPinned = d.pins?.includes(s.id) || false
-    const canPin = d.date > localDay() || (d.date === localDay() && minute(s.start) > current())
     const prior = Strategy.previous(planner(), d.date, s, data.spaces)
-    const rooms = data.spaces.filter((x) => x.slotId === s.id && !x.archived)
+    const currentRoom = roomFor(s)
+    const canPin =
+      !currentRoom?.runs?.length &&
+      (d.date > localDay() || (d.date === localDay() && minute(s.start) > current()))
+    const rooms = data.spaces.filter((x) => x.slotId === s.id && !x.archived && x !== currentRoom)
     const archive = planner().catalogs.find((c) => c.id === s.catalog)
     const courseIndex = (archive || planner()).courses.findIndex((c) => c.name === s.course)
     const chapterIndex = (archive || planner()).courses[courseIndex]?.chapters.findIndex(
@@ -216,14 +245,14 @@ const DayView = (() => {
           (older ? '/' + archive.id : '')
     return `<article class="day-slot ${active(s, d.date) ? 'is-current' : ''}" data-slot="${esc(s.id)}">
     <div class="time-pin"><i></i><time>${esc(s.start)}</time><span>${esc(s.end)}</span><small>${length(s)} 分钟</small></div>
-    <div class="slot-card"><div class="slot-strip"><div>${link ? `<a class="slot-course" href="${link}">${esc(s.course)} ↗</a>` : chip(s.course)}${s.chapter ? '<small>' + esc(s.chapter) + '</small>' : ''}${canPin ? `<button type="button" data-pin-slot class="pin-slot" aria-pressed="${isPinned}" title="固定后调整日程时会保留此段">${isPinned ? '已固定 ✓' : '固定时段'}</button>` : ''}</div><span class="slot-progress">${report(s)}</span></div>
+    <div class="slot-card"><div class="slot-strip"><div>${link ? `<a class="slot-course" href="${link}">${esc(s.course)} ↗</a>` : chip(s.course)}${s.chapter ? '<small>' + esc([s.chapter, ...(s.related || [])].join(' · ')) + '</small>' : ''}${canPin ? `<button type="button" data-pin-slot class="pin-slot" aria-pressed="${isPinned}" title="固定后调整日程时会保留此段">${isPinned ? '已固定 ✓' : '固定时段'}</button>` : ''}</div><span class="slot-progress">${report(s)}</span></div>
      <h2>${Classroom.rich(shown.title)}</h2>
      ${prior ? `<a class="carried-from" href="${jump(prior.date)}"><strong>接续 ${esc(dateText(prior.date))} →</strong> ${esc(trim(prior.slot.feedback?.remaining || prior.slot.title, 155))}</a>` : ''}
      <p class="slot-method">${Classroom.rich(shown.method)}</p>
      <div class="slot-goal">${ico('check')}<span>${Classroom.rich(shown.goal)}</span></div>${note}
      <details class="rationale"><summary>为什么这样安排</summary><p>${Classroom.rich(shown.reason)}</p>
        <div class="actions">${s.refs.map((id) => `<button class="btn plain" type="button" data-plan-source="${esc(id)}">查看资料 ${esc(id)}</button>`).join('')}</div></details>
-     <div class="actions slot-actions">${rooms.map((x) => `<a class="btn" href="#studio/${esc(x.id)}/${esc(x.active)}">继续${x.mode === 'experiment' ? '实验' : '研习'} · ${esc(trim(x.title, 18))}</a>`).join('')}<button type="button" data-plan-study="study" class="btn ${rooms.length ? '' : 'primary'}">${ico('book')}${rooms.length ? '新研习' : '开始研习'}</button><button type="button" data-plan-study="experiment" class="btn plain">${ico('pulse')}做实验</button>${d.date === localDay() ? `<button type="button" class="btn plain start-clock" data-clock="start" data-date="${d.date}" data-clock-id="${s.id}">开始计时</button>` : ''}</div>
+     <div class="actions slot-actions">${rooms.map((x) => `<a class="btn" href="#studio/${esc(x.id)}/${esc(x.active)}">继续${x.mode === 'experiment' ? '实验' : '研习'} · ${esc(trim(x.title, 18))}</a>`).join('')}<button type="button" data-plan-study="study" title="使用当前 DeepSeek 模型生成整节课，按 API 用量计费" class="btn primary">${ico('book')}${currentRoom ? '继续上课' : '开始上课'}</button>${d.date === localDay() ? `<button type="button" class="btn plain start-clock" data-clock="start" data-date="${d.date}" data-clock-id="${s.id}">开始计时</button>` : ''}</div>
      ${record(s)}
     </div></article>`
   }
@@ -248,11 +277,11 @@ const DayView = (() => {
       .map(
         (
           s,
-        ) => `<button type="button" class="jump-slot" data-slot-jump="${esc(s.id)}"><time>${esc(s.start)}–${esc(s.end)}</time>
-      <b>${esc(s.course)}</b><span>${esc(checkedSlot(s).exercise.title)}</span><small data-jump-record="${esc(s.id)}">${Strategy.recorded(s) ? report(s) : active(s, d.date) ? '进行中' : '查看时段'}　↘</small></button>`,
+        ) => `<div class="timetable-row"><button type="button" class="jump-slot" data-slot-jump="${esc(s.id)}"><time>${esc(s.start)}–${esc(s.end)}</time>
+      <b>${esc(s.course)}</b><span>${esc(checkedSlot(s).exercise.title)}</span><small data-jump-record="${esc(s.id)}">${Strategy.recorded(s) ? report(s) : active(s, d.date) ? '进行中' : '查看时段'}　↘</small></button><button type="button" class="quick-lesson" data-open-lesson="${esc(s.id)}">${roomFor(s) ? '继续' : '上课'} →</button></div>`,
       )
       .join('')
-    return `<section class="overview-table" aria-label="学习时间表"><div class="row"><h2>学习时间表</h2><span>${d.slots.length} 段　·　${d.slots.reduce((t, s) => t + length(s), 0)} 分钟</span></div>${rows}</section>`
+    return `<section class="overview-table" aria-label="学习时间表"><div class="row"><h2>学习时间表</h2><span>${d.slots.length} 段　·　${d.slots.reduce((t, s) => t + length(s), 0)} 分钟</span></div>${rows}<small class="lesson-fee">打开新课时，由 DeepSeek 结合本节资料讲授，按 API 用量计费。继续已保存的课可直接阅读。</small></section>`
   }
   function summary(d, archive = false) {
     const has = d.slots.length > 0,
@@ -301,13 +330,55 @@ const DayView = (() => {
     <div><small>我的课程</small><p>${esc(trim(p.profile.courses) || '参照课程资料')} ${p.profile.materials.selection.length ? ' · ' + p.profile.materials.selection.length + ' 份附件' : ''}</p></div></div>
     ${adjustForm(date, false)}</section>`
   }
+
+  function programOverview(d) {
+    if (!d?.period || d.period.start === d.period.end) return ''
+    const seq = planner().days.filter((v) => v.date >= d.period.start && v.date <= d.period.end)
+    const todayIndex = seq.indexOf(d),
+      all = seq.flatMap((v) => v.slots)
+    const courses = [...new Set(all.map((s) => s.course))]
+    const duration = all.reduce((n, s) => n + length(s), 0)
+    const tag =
+      duration % 60
+        ? Math.floor(duration / 60) + ' 小时 ' + (duration % 60) + ' 分钟'
+        : duration / 60 + ' 小时'
+    const scale = Math.max(1, ...seq.map((v) => v.slots.reduce((n, t) => n + length(t), 0)))
+    return `<section class="program-road" aria-label="整个学习周期">
+    <div class="road-head"><div><small>第 ${todayIndex + 1} / ${seq.length} 天</small>
+      <strong>${d.period.start.slice(5).replace('-', '/')} — ${d.period.end.slice(5).replace('-', '/')}</strong></div>
+      <span>${courses.length} 门课程 · ${all.length} 节 · ${tag}</span></div>
+    <nav class="road-days" aria-label="逐日课程分布">${seq
+      .map((v, i) => {
+        const totals = courses.map((c) =>
+          v.slots.filter((t) => t.course === c).reduce((n, s) => n + length(s), 0),
+        )
+        const mins = totals.reduce((a, b) => a + b, 0)
+        return `<a href="${jump(v.date)}" class="road-day" ${d === v ? 'aria-current="date"' : ''} title="${esc(v.summary)}"><span>${v.date === localDay() ? '今天' : v.date.slice(5).replace('-', '/')}</span>
+        <div class="road-bars">${totals.map((m, j) => (m ? `<i class="unit-${j % 6}" style="width:${(100 * m) / scale}%"></i>` : '')).join('')}</div>
+        <small>${mins ? mins + ' 分钟' : '未排课'}</small></a>`
+      })
+      .join('')}</nav>
+    <div class="road-legend">${courses.map((c, i) => `<span><i class="unit-${i % 6}"></i>${esc(c)}</span>`).join('')}</div>
+    <details class="road-outline"><summary>查看全部课时</summary>
+    ${all.length && globalThis.CalendarFile?.writeMany ? '<button class="btn" type="button" data-period-ics>整期课表导出到日历</button>' : ''}
+    ${seq
+      .map(
+        (
+          v,
+        ) => `<div class="road-lesson"><a href="${jump(v.date)}"><b>${esc(dateText(v.date))}</b><span>${esc(v.summary)}</span></a>
+     ${v.slots.map((t) => `<a href="${jump(v.date)}/${esc(t.id)}"><time>${t.start}–${t.end}</time><span>${esc(t.course)} · ${esc(checkedSlot(t).exercise.title)}</span></a>`).join('')}</div>`,
+      )
+      .join('')}
+    </details></section>`
+  }
   function adjustForm(date, redo) {
     const p = planner()
     return `<form id="adjust-plan">${questions(date)}<label>${redo ? '想调整哪里？' : '这一天有什么变化？'}<textarea id="adjust" rows="3" maxlength="4000" placeholder="可以补充临时安排、想优先解决的难点，或希望怎样调整节奏。">${esc(p.adjustments[date] || '')}</textarea></label>
    <div class="relative-date" hidden></div>
-   ${redo ? '<p class="sub">已固定、已经开始或写过记录的时段会保留。其余时段按新要求重排，原版本仍可查看。</p>' : ''}
-   ${Strategy.reusable(p) ? '<label class="tick reuse-course"><input type="checkbox" id="reuse-catalog" checked>沿用现有课程目录，不重传教材正文</label>' : ''}<details class="cloud-options"><summary>复盘范围与生成设置</summary>${Welcome.cloudOptions(p.profile)}</details>
-   <button type="submit" class="btn primary plan-cta">${redo ? '预览调整请求' : date === localDay() ? '预览并生成今日计划' : date === Strategy.shift(localDay(), 1) ? '预览并生成明日计划' : '预览并生成计划'}　→</button></form>`
+   ${redo ? '<p class="sub">已开过课、已固定、已经开始或写过记录的时段会保留。其余时段按新要求重排，原版本仍可查看。</p>' : ''}
+   ${redo && get(date)?.period?.end > date ? `<label class="tick"><input type="checkbox" name="remaining-course">同步调整后续课程，直到 ${esc(get(date).period.end.slice(5).replace('-', '/'))}</label>` : ''}
+   ${Welcome.cloudOptions(p.profile)}
+   <button type="submit" class="btn primary plan-cta">${redo ? '按新要求重排' : '生成这一天的安排'}　→</button></form>`
   }
   function today(input) {
     const p = planner(),
@@ -324,11 +395,15 @@ const DayView = (() => {
           ? '回到今天'
           : '规划下一天'
     const nextButton = `<a class="btn primary next-day" href="${jump(ahead)}">${label}　→</a>`
+    const adapt =
+      d && d.period?.end >= ahead
+        ? `<button type="button" class="btn adapt-plan" data-adapt>按学习进度调整后续 ${Program.span(ahead, d.period.end)} 天</button>`
+        : ''
     const ready =
       (p.profile.schedule.trim() || p.profile.calendar.selection.length || p.profile.windows.length) &&
       (p.profile.courses.trim() || p.profile.materials.selection.length)
     const empty = `<section class="card day-empty"><div class="iconBox">${ico('calendar')}</div><h2>${date < localDay() ? '这一天没有计划' : '先告诉我你的时间和目标'}</h2><p class="sub">${date < localDay() ? '此日期没有保存的学习安排。' : '直接描述作息和课程，或上传课表与教材。'}</p>${date < localDay() ? nextButton : '<a class="btn primary" href="#custom/time">开始私人定制　→</a>'}</section>`
-    return `<div id="day-plan" data-date="${date}">${calendar(date)}<div id="plan-live"></div><p class="danger" role="alert" id="plan-error"></p>
+    return `<div id="day-plan" data-date="${date}">${calendar(date)}${programOverview(d)}<div id="plan-live"></div><p class="danger" role="alert" id="plan-error"></p>
     ${
       !d && (!ready || date < localDay())
         ? empty
@@ -337,12 +412,12 @@ const DayView = (() => {
      <div class="day-rail">
       ${
         d
-          ? `<section class="card daily-total"><div id="day-progress">${progress(d)}</div>${nextButton}
+          ? `<section class="card daily-total"><div id="day-progress">${progress(d)}</div>${nextButton}${adapt}
        ${date >= localDay() ? `<details class="rearrange" ${p.adjustments[date] ? 'open' : ''}><summary>调整这一天</summary>${adjustForm(date, true)}</details>` : ''}${previousVersions(d)}</section>`
           : ''
       }
       <section class="card"><h2>${d ? '带入下一天' : '本次复盘'}</h2><div id="habit-info">${learnings(Cadence.analyze(p.days, d ? ahead : date))}</div></section>
-      ${d ? `<div class="actions"><a class="btn plain" href="#courses">${ico('book')}我的课程</a><a class="btn plain" href="#journal">${ico('bars')}查看记录</a>${d.slots.length && globalThis.CalendarFile ? '<button class="btn plain" type="button" data-ics>导出到日历</button>' : ''}</div>` : ''}
+      ${d ? `<div class="actions"><a class="btn plain" href="#courses">${ico('book')}我的课程</a><a class="btn plain" href="#journal">${ico('bars')}查看记录</a>${d.slots.length && globalThis.CalendarFile ? '<button class="btn plain" type="button" data-ics>导出当天日历</button>' : ''}</div>` : ''}
      </div></div>`
     }</div>`
   }
@@ -398,7 +473,9 @@ const DayView = (() => {
       }
       f.onsubmit = (e) => {
         e.preventDefault()
-        start(date)
+        if (f.elements['remaining-course']?.checked && d?.period)
+          start(date, { period: { start: date, end: d.period.end }, parent: d.period })
+        else start(date, { parent: d?.period })
       }
     }
     if (f)
@@ -423,6 +500,8 @@ const DayView = (() => {
       })
     if (!d) return
     const read = (node) => d.slots.find((s) => s.id === node.dataset.slot)
+    const shown = $('.road-day[aria-current]', root)
+    if (shown) shown.parentNode.scrollLeft = Math.max(0, shown.offsetLeft - shown.parentNode.offsetLeft - 70)
     const target = route()[2]
     if (target)
       requestAnimationFrame(() => {
@@ -481,14 +560,39 @@ const DayView = (() => {
     root.addEventListener('click', async (e) => {
       const control = e.target.closest('button')
       if (!control) return
-      if (control.hasAttribute('data-ics')) {
+      if (control.hasAttribute('data-adapt')) {
+        const next = date < localDay() ? localDay() : Strategy.shift(date, 1)
+        if (d.period?.end >= next)
+          await start(next, { period: { start: next, end: d.period.end }, parent: d.period })
+        return
+      }
+      if (control.hasAttribute('data-ics') || control.hasAttribute('data-period-ics')) {
         try {
-          const slots = d.slots.map((s) => ({ ...s, ...checkedSlot(s).exercise }))
-          const text = CalendarFile.write({ date: d.date, at: d.at, slots })
-          download(new Blob([text], { type: 'text/calendar;charset=utf-8' }), '理工研习室-' + d.date + '.ics')
+          const period = control.hasAttribute('data-period-ics') && d.period
+          const days = period
+            ? planner().days.filter((v) => v.date >= period.start && v.date <= period.end)
+            : [d]
+          const text = CalendarFile.writeMany(
+            days.map(({ date, at, slots }) => ({
+              date,
+              at,
+              slots: slots.map((s) => ({ ...s, ...checkedSlot(s).exercise })),
+            })),
+          )
+          const label = period ? period.start + '至' + period.end : d.date
+          download(new Blob([text], { type: 'text/calendar;charset=utf-8' }), '理工研习室-' + label + '.ics')
           toast('已导出学习安排，不含完成记录。')
         } catch (error) {
           fail(error.message)
+        }
+        return
+      }
+      if (control.dataset.openLesson) {
+        control.disabled = true
+        try {
+          await Planner.learnSlot(d.date, control.dataset.openLesson)
+        } finally {
+          control.disabled = false
         }
         return
       }
@@ -570,24 +674,13 @@ const DayView = (() => {
       }
       if (control.dataset.planSource) Sources.reference(course, control.dataset.planSource)
       if (control.dataset.planStudy) {
-        const mode = control.dataset.planStudy
-        const task = checkedSlot(s).exercise
-        const prior = Strategy.previous(planner(), d.date, s, data.spaces)
-        const question = Strategy.lessonPrompt(s, task, mode, prior)
+        control.disabled = true
         try {
-          await learn({
-            course: s.course,
-            chapter: s.chapter,
-            question,
-            mode,
-            prior: prior?.room,
-            refs: s.refs,
-            slotId: s.id,
-            planDate: d.date,
-            catalog: course,
-          })
-        } catch (err) {
-          fail(err.message)
+          await Planner.learnSlot(d.date, s.id)
+        } catch (e) {
+          fail(e.message)
+        } finally {
+          control.disabled = false
         }
       }
     })
@@ -607,5 +700,5 @@ const DayView = (() => {
       if (indicator && !Strategy.recorded(s)) indicator.textContent = (now ? '进行中' : '查看时段') + '　↘'
     }
   }
-  return { today, journal, mount, get, dateText, previewDay, tick }
+  return { today, journal, mount, get, lesson, dateText, previewDay, tick }
 })()

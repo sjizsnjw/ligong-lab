@@ -11,7 +11,8 @@ const localDay = (d = new Date()) =>
 const stamp = (d) => new Date(d).toLocaleString('zh-CN')
 const uid = () => crypto.randomUUID?.() || Math.random().toString(36).slice(2)
 const book = JSON.parse($('#lesson-data').textContent)
-$('#lecture').innerHTML = Classroom.render(book)
+book.standalone = true
+$('#lecture').innerHTML = Classroom.render(book, true)
 $('#refnames').innerHTML = book.sources.map((s) => '<p>' + esc(s.id + ' · ' + s.label) + '</p>').join('')
 for (const el of document.querySelectorAll('[data-b]')) {
   const i = +el.dataset.b

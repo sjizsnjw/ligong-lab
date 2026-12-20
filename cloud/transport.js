@@ -11,7 +11,7 @@ import {
   rejection,
   requestBody,
   readInferenceStream,
-} from './deepseek-core.js'
+} from './deepseek-core.js?v=598d049df80c7538'
 
 async function* bytes(stream) {
   const reader = stream.getReader()

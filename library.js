@@ -24,7 +24,7 @@ const Library = (() => {
        <div class="doc-head"><button class="doc-link" data-document="open" type="button">
        <span class="doc-stamp">${esc(tag)}</span><span><b>${esc(d.title)}</b><small>${d.meta?.count ? Number(d.meta.count) + ' 页或片段 · ' : ''}${d.meta?.kind === 'image' ? '查看照片' : '预览原文'}${usage.length ? '　·　' + usage.join('、') : ''}</small></span></button>
        <button class="btn plain" data-document="options" aria-label="管理 ${esc(d.title)}">•••</button></div>
-        <div class="actions">${d.meta?.kind === 'calendar' ? '<button class="btn" data-document="schedule">用于课表</button>' : '<button class="btn" data-document="course">用于课程</button><button class="btn plain" data-document="schedule">用于课表</button><button class="btn plain" data-document="study">研习</button><button class="btn plain" data-document="experiment">做实验</button>'} </div>
+        <div class="actions">${d.meta?.kind === 'calendar' ? '<button class="btn" data-document="schedule">用于课表</button>' : '<button class="btn" data-document="course">用于课程</button><button class="btn plain" data-document="schedule">用于课表</button><button class="btn plain" data-document="study">带入研习</button>'} </div>
      </article>`
         })
         .join('') ||
@@ -34,7 +34,7 @@ const Library = (() => {
   const view = () =>
     title(
       '个人知识库',
-      '上传后只保存在本机，选入计划或研习后才会进入发送预览。',
+      '上传后保存在本机，生成课表或研习内容时才会使用选中的资料。',
       button('存储与备份', 'settings'),
     ) +
     `<section class="library-drop card" id="archive-drop">
@@ -69,8 +69,7 @@ const Library = (() => {
      <div class="knowledge-location"><h3>${esc(hit.title)}</h3><span>${esc(page + detail)}</span></div>
      <p class="knowledge-quote">${hit.left ? '…' : ''}${esc(hit.before)}<mark>${esc(hit.match)}</mark>${esc(hit.after)}${hit.right ? '…' : ''}</p>
      <div class="actions"><button type="button" class="btn plain" data-hit-action="open">查看原文</button>
-       <button type="button" class="btn primary" data-hit-action="study">带入研习</button>
-       <button type="button" class="btn" data-hit-action="experiment">带入实验</button></div>
+       <button type="button" class="btn primary" data-hit-action="study">带入研习</button></div>
    </article>`
   }
   function bindSearch(query, cards) {
@@ -136,7 +135,7 @@ const Library = (() => {
         summary.push('仅列 ' + results.hits.length + ' 条，优先列出各份资料的首处。可添加关键词缩小范围')
       notes.textContent = summary.join(' · ')
       help.textContent = matchingPages
-        ? '每页展示第一处匹配。带入研习或实验只选这一页或片段，发送前仍可检查。'
+        ? '每页展示第一处匹配。带入研习后只选中这一页或片段，可在课中开启互动实验。'
         : tip
       showMore()
       if (innerWidth <= 740 && form.getBoundingClientRect().top > innerHeight * 0.35)
@@ -241,7 +240,7 @@ const Library = (() => {
           picker.dispatchEvent(new Event('change'))
           find.value = run.term
           find.dispatchEvent(new Event('input'))
-        } else if (mode === 'study' || mode === 'experiment') {
+        } else if (mode === 'study') {
           await Planner.learn({
             mode,
             question: '',
@@ -367,9 +366,7 @@ const Library = (() => {
             ? [p.calendar, 'custom/time']
             : action === 'course'
               ? [p.materials, 'custom/courses']
-              : action === 'experiment'
-                ? [data.labComposer, 'sim']
-                : [data.composer, 'study']
+              : [data.composer, 'study']
         if (Studio.busy(s)) throw Error('生成期间不能修改本轮资料。')
         Sources.add(s, d)
         await save()

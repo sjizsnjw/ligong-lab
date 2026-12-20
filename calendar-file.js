@@ -606,7 +606,7 @@
       '@ligong-lab.local'
     )
   }
-  function write(plan) {
+  function addEvents(plan, lines, keys, bounds) {
     const ordinal = calendarDay(plan?.date)
     if (ordinal === null) throw Error('无法导出无效的计划日期。')
     if (!Array.isArray(plan.slots) || !plan.slots.length) throw Error('这一天没有可导出的学习时段。')
@@ -618,14 +618,6 @@
       .replace(/[-:]/g, '')
       .replace(/\.\d+Z$/, 'Z')
     if (!/^\d{8}T\d{6}Z$/.test(created)) throw Error('计划的生成时间无效。')
-    const lines = [
-      'BEGIN:VCALENDAR',
-      'VERSION:2.0',
-      'PRODID:-//Ligong Lab//Personal Study Plan//ZH',
-      'CALSCALE:GREGORIAN',
-    ]
-    const keys = new Set()
-    let budget = 2000000
     for (const s of plan.slots) {
       if (!timeString(s?.start) || (!timeString(s.end) && s.end !== '24:00') || s.start >= s.end)
         throw Error('有学习时段缺少有效的开始或结束时间。')
@@ -634,7 +626,7 @@
         method = field(s.method || ''),
         goal = field(s.goal || '')
       if (!title.trim() || !course.trim()) throw Error('计划中的课程或任务缺少名称。')
-      if ((budget -= title.length + course.length + method.length + goal.length) < 0)
+      if ((bounds.remaining -= title.length + course.length + method.length + goal.length) < 0)
         throw Error('日历内容过长，请按天分别导出。')
       const key = eventKey(date, s)
       if (keys.has(key)) throw Error('日历中有重复的任务编号，请先核对计划。')
@@ -658,10 +650,31 @@
         'END:VEVENT',
       )
     }
+  }
+  function writeMany(plans) {
+    if (!Array.isArray(plans) || !plans.length || plans.length > 90) throw Error('请选择 1 到 90 天的课表。')
+    const lines = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//Ligong Lab//Personal Study Plan//ZH',
+      'CALSCALE:GREGORIAN',
+    ]
+    const keys = new Set(),
+      dates = new Set(),
+      bounds = { remaining: 2000000 }
+    for (const plan of plans) {
+      if (calendarDay(plan?.date) === null) throw Error('无法导出无效的计划日期。')
+      if (dates.has(plan.date)) throw Error('计划日期重复，请只选择这一天的一个版本。')
+      dates.add(plan.date)
+      if (Array.isArray(plan.slots) && !plan.slots.length) continue
+      addEvents(plan, lines, keys, bounds)
+    }
+    if (!keys.size) throw Error('所选日期没有可导出的学习时段。')
     lines.push('END:VCALENDAR')
     return lines.map(fold).join('\r\n') + '\r\n'
   }
-  const api = Object.freeze({ read, write })
+  const write = (plan) => writeMany([plan])
+  const api = Object.freeze({ read, write, writeMany })
   if (typeof module !== 'undefined' && module.exports) module.exports = api
   root.CalendarFile = api
 })(globalThis)

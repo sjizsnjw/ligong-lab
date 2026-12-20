@@ -73,7 +73,7 @@ export function graphConstraints(input) {
             ...(s.surface ? [s.surface] : []),
             ...(s.ode?.states || []),
           ]) {
-            for (const k of ['expr', 'x', 'y', 'x2', 'y2', 'r', 'u', 'v', 'initial', 'rate'])
+            for (const k of ['expr', 'spacing', 'x', 'y', 'x2', 'y2', 'r', 'u', 'v', 'initial', 'rate'])
               if (typeof item[k] === 'string') item[k] = item[k].replace(re, '(' + p.value + ')')
           }
           log.add('按要求固定 ' + p.key + ' = ' + p.value + ' ' + (p.unit || '') + '。')

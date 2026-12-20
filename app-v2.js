@@ -262,7 +262,7 @@ const ModelClient = (() => {
       const check = generation
       let factory
       try {
-        factory = await import('./cloud/runtime.js')
+        factory = await import('./cloud/runtime.js?v=598d049df80c7538')
       } catch {
         throw Error('云端连接组件加载失败，请检查网络并刷新，或使用新版浏览器。')
       }
@@ -1192,7 +1192,7 @@ const ModelClient = (() => {
       '@ligong-lab.local'
     )
   }
-  function write(plan) {
+  function addEvents(plan, lines, keys, bounds) {
     const ordinal = calendarDay(plan?.date)
     if (ordinal === null) throw Error('无法导出无效的计划日期。')
     if (!Array.isArray(plan.slots) || !plan.slots.length) throw Error('这一天没有可导出的学习时段。')
@@ -1204,14 +1204,6 @@ const ModelClient = (() => {
       .replace(/[-:]/g, '')
       .replace(/\.\d+Z$/, 'Z')
     if (!/^\d{8}T\d{6}Z$/.test(created)) throw Error('计划的生成时间无效。')
-    const lines = [
-      'BEGIN:VCALENDAR',
-      'VERSION:2.0',
-      'PRODID:-//Ligong Lab//Personal Study Plan//ZH',
-      'CALSCALE:GREGORIAN',
-    ]
-    const keys = new Set()
-    let budget = 2000000
     for (const s of plan.slots) {
       if (!timeString(s?.start) || (!timeString(s.end) && s.end !== '24:00') || s.start >= s.end)
         throw Error('有学习时段缺少有效的开始或结束时间。')
@@ -1220,7 +1212,7 @@ const ModelClient = (() => {
         method = field(s.method || ''),
         goal = field(s.goal || '')
       if (!title.trim() || !course.trim()) throw Error('计划中的课程或任务缺少名称。')
-      if ((budget -= title.length + course.length + method.length + goal.length) < 0)
+      if ((bounds.remaining -= title.length + course.length + method.length + goal.length) < 0)
         throw Error('日历内容过长，请按天分别导出。')
       const key = eventKey(date, s)
       if (keys.has(key)) throw Error('日历中有重复的任务编号，请先核对计划。')
@@ -1244,10 +1236,31 @@ const ModelClient = (() => {
         'END:VEVENT',
       )
     }
+  }
+  function writeMany(plans) {
+    if (!Array.isArray(plans) || !plans.length || plans.length > 90) throw Error('请选择 1 到 90 天的课表。')
+    const lines = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//Ligong Lab//Personal Study Plan//ZH',
+      'CALSCALE:GREGORIAN',
+    ]
+    const keys = new Set(),
+      dates = new Set(),
+      bounds = { remaining: 2000000 }
+    for (const plan of plans) {
+      if (calendarDay(plan?.date) === null) throw Error('无法导出无效的计划日期。')
+      if (dates.has(plan.date)) throw Error('计划日期重复，请只选择这一天的一个版本。')
+      dates.add(plan.date)
+      if (Array.isArray(plan.slots) && !plan.slots.length) continue
+      addEvents(plan, lines, keys, bounds)
+    }
+    if (!keys.size) throw Error('所选日期没有可导出的学习时段。')
     lines.push('END:VCALENDAR')
     return lines.map(fold).join('\r\n') + '\r\n'
   }
-  const api = Object.freeze({ read, write })
+  const write = (plan) => writeMany([plan])
+  const api = Object.freeze({ read, write, writeMany })
   if (typeof module !== 'undefined' && module.exports) module.exports = api
   root.CalendarFile = api
 })(globalThis)
@@ -1296,7 +1309,9 @@ const ModelClient = (() => {
       )
     )
       return 'text'
-    fail('暂不支持该格式。可使用 ICS、PDF、DOCX、PPTX、XLSX、文本、代码、JPEG、PNG、WebP 或本机支持的 HEIC 和 HEIF。')
+    fail(
+      '暂不支持该格式。可使用 ICS、PDF、DOCX、PPTX、XLSX、文本、代码、JPEG、PNG、WebP 或本机支持的 HEIC 和 HEIF。',
+    )
   }
 
   // Only busy ranges may leave this reader. Do not cache calendar contents as source text.
@@ -1323,12 +1338,18 @@ const ModelClient = (() => {
       if (!warnings.includes(message)) warnings.push(message)
     }
     let total = 0
-    const add = (label, s, image = false) => {
+    const add = (label, s, image = false, figures = []) => {
       const text = clean(s)
       if (pages.length >= maxPages) fail('资料超过 800 页，请分段导入。')
       if (text.length > maxPage) fail(label + ' 的文本超过 24 万字，请分成较小的页面或数据表。')
       if ((total += text.length) > maxText) fail('资料总文本超过 300 万字，请分段导入。')
-      pages.push({ number: pages.length + 1, label, text, ...(image ? { image: true } : {}) })
+      pages.push({
+        number: pages.length + 1,
+        label,
+        text,
+        ...(image || figures.length ? { image: true } : {}),
+        ...(figures.length ? { figures } : {}),
+      })
     }
     const progress = (i, n, label) => onProgress(i, n, label)
     if (kind === 'calendar') {
@@ -1353,7 +1374,6 @@ const ModelClient = (() => {
       } finally {
         bmp.close()
       }
-      warn('图片不含可检索文字。选中图片后才会交给视觉模型。')
     } else if (kind === 'pdf') {
       await readPDF(file, { add, warn, progress })
     } else if (kind === 'text') {
@@ -1431,7 +1451,7 @@ const ModelClient = (() => {
     }
   }
 
-  async function pageImage(file, pageNumber = 1) {
+  async function pageImage(file, pageNumber = 1, figure = 1) {
     const kind = kindOf(file),
       num = Number(pageNumber)
     if (!Number.isInteger(num) || num < 1) fail('请指定有效页码。')
@@ -1443,22 +1463,122 @@ const ModelClient = (() => {
         src.close()
       }
     }
-    if (kind !== 'pdf') fail('仅支持 PDF 的有效页和图片原图。')
-    return withPDF(file, async (doc, api) => {
-      if (num > doc.numPages) fail('页码超过这份 PDF 的范围。')
-      const page = await doc.getPage(num)
-      const base = page.getViewport({ scale: 1 })
-      return toJpeg(
-        base.width,
-        base.height,
-        async (ctx, w, h) => {
-          const viewport = page.getViewport({ scale: Math.min(w / base.width, h / base.height) })
-          await page.render({ canvasContext: ctx, viewport, annotationMode: api.AnnotationMode.DISABLE })
-            .promise
+    if (kind === 'docx' || kind === 'pptx') return (await pageImages(file, [num], undefined, [figure]))[0]
+    if (kind !== 'pdf') fail('这份资料没有可附上的图片。')
+    return (await pageImages(file, [num]))[0]
+  }
+  // A batch owns a single PDF worker. Render one page at a time, releasing
+  // the operator list and canvas before decoding the next scan.
+  async function pageImages(file, numbers, signal, indices = []) {
+    if (!Array.isArray(numbers) || numbers.length > 24 || numbers.some((n) => !Number.isInteger(n) || n < 1))
+      fail('请指定有效的附图页码。')
+    signal?.throwIfAborted()
+    if (!numbers.length) return []
+    const kind = kindOf(file)
+    if (kind === 'docx' || kind === 'pptx') {
+      const zip = await officePackage(file)
+      const pictures = []
+      // Resolve local relationships afresh. Never treat a client-supplied
+      // media filename or external hyperlink as a readable image.
+      await readOffice(
+        file,
+        kind,
+        {
+          add: (_label, _text, _image, items = []) => pictures.push(items),
+          progress: () => signal?.throwIfAborted(),
+          warn: () => {},
         },
-        true,
+        zip,
       )
+      const encoded = new Map(),
+        result = []
+      for (const [i, page] of numbers.entries()) {
+        signal?.throwIfAborted()
+        const index = indices[i] ?? 1
+        if (!Number.isInteger(index) || index < 1) fail('请选择有效的内嵌图编号。')
+        const name = pictures[page - 1]?.[index - 1]
+        if (!name) fail('这页没有选中的内嵌图，请重新查看原文。')
+        if (!encoded.has(name)) {
+          const input = new File([await zip.binary(name)], name.split('/').at(-1))
+          const photo = await bitmap(input)
+          try {
+            encoded.set(name, await photoPreview(photo))
+          } finally {
+            photo.close()
+          }
+        }
+        result.push(encoded.get(name))
+      }
+      return result
+    }
+    if (kind !== 'pdf') {
+      if (numbers.length !== 1 || numbers[0] !== 1) fail('请指定有效的图片页码。')
+      return [await pageImage(file)]
+    }
+    return withPDF(file, async (doc, api) => {
+      const result = []
+      for (const num of numbers) {
+        signal?.throwIfAborted()
+        if (num > doc.numPages) fail('页码超过这份 PDF 的范围。')
+        const page = await doc.getPage(num)
+        try {
+          const base = page.getViewport({ scale: 1 })
+          result.push(
+            await toJpeg(
+              base.width,
+              base.height,
+              async (ctx, w, h) => {
+                const viewport = page.getViewport({ scale: Math.min(w / base.width, h / base.height) })
+                const task = page.render({
+                  canvasContext: ctx,
+                  viewport,
+                  annotationMode: api.AnnotationMode.DISABLE,
+                })
+                const cancel = () => task.cancel()
+                signal?.addEventListener('abort', cancel, { once: true })
+                try {
+                  await task.promise
+                } finally {
+                  signal?.removeEventListener('abort', cancel)
+                }
+              },
+              true,
+            ),
+          )
+        } finally {
+          page.cleanup()
+        }
+      }
+      signal?.throwIfAborted()
+      return result
     })
+  }
+  // An unusually dense scan can overrun a model reply even as a one-page
+  // request. Use overlapping horizontal bands of the already authorized
+  // raster. No neighbouring pages or original image metadata are added.
+  async function imageBand(url, range, signal) {
+    const [top, bottom] = range || []
+    if (
+      ![top, bottom].every(Number.isInteger) ||
+      top < 0 ||
+      bottom > 1000 ||
+      top >= bottom ||
+      !/^data:image\/jpeg;base64,/.test(url)
+    )
+      fail('局部原图范围无效。')
+    signal?.throwIfAborted()
+    const img = new Image()
+    img.src = url
+    await img.decode()
+    try {
+      signal?.throwIfAborted()
+      const width = img.naturalWidth
+      const y = Math.floor((img.naturalHeight * top) / 1000)
+      const h = Math.ceil((img.naturalHeight * bottom) / 1000) - y
+      return await toJpeg(width, h, (ctx, w, height) => ctx.drawImage(img, 0, y, width, h, 0, 0, w, height))
+    } finally {
+      img.removeAttribute('src')
+    }
   }
   async function toJpeg(w, h, paint, vector = false) {
     if (!Number.isFinite(w + h) || w <= 0 || h <= 0) fail('图片页尺寸无效。')
@@ -1481,8 +1601,7 @@ const ModelClient = (() => {
       canvas.width = canvas.height = 0
     }
   }
-  const heifHint =
-    '这张 HEIC 或 HEIF 照片无法在当前浏览器解码。请在相册中导出为 JPEG，或将照片截图后上传。'
+  const heifHint = '这张 HEIC 或 HEIF 照片无法在当前浏览器解码。请在相册中导出为 JPEG，或将照片截图后上传。'
   const tooLarge = '图片尺寸过大。请先裁剪、缩小照片，或上传截图。'
   const fullPixels = 48000000
   function checkPhotoSize(w, h) {
@@ -1493,12 +1612,16 @@ const ModelClient = (() => {
   function heifSize(raw, v, ascii) {
     // Walk only ftyp and meta/iprp/ipco/ispe. Never interpret compressed
     // image bytes as metadata. Check every declared tile and display size.
-    let budget = 4096, type = '', w = 0, h = 0
+    let budget = 4096,
+      type = '',
+      w = 0,
+      h = 0
     function boxes(at, end, level) {
       while (at < end) {
         if (--budget < 0 || end - at < 8) fail(heifHint)
         const tag = ascii(at + 4, 4)
-        let size = v.getUint32(at), body = at + 8
+        let size = v.getUint32(at),
+          body = at + 8
         if (size === 1) {
           if (end - at < 16 || v.getUint32(at + 8)) fail(heifHint)
           size = v.getUint32(at + 12)
@@ -1521,7 +1644,8 @@ const ModelClient = (() => {
           boxes(body, next, level + 1)
         } else if (level === 3 && tag === 'ispe') {
           if (next - body < 12) fail(heifHint)
-          const width = v.getUint32(body + 4), height = v.getUint32(body + 8)
+          const width = v.getUint32(body + 4),
+            height = v.getUint32(body + 8)
           checkPhotoSize(width, height)
           if (width * height > w * h) {
             w = width
@@ -1603,12 +1727,13 @@ const ModelClient = (() => {
     // Request only one dimension to preserve the browser's EXIF orientation.
     if (typeof createImageBitmap === 'function') {
       try {
-        source = scale < 1
-          ? await createImageBitmap(input, {
-              resizeWidth: Math.min(h, Math.max(1, Math.round(w * scale))),
-              resizeQuality: 'high',
-            })
-          : await createImageBitmap(input)
+        source =
+          scale < 1
+            ? await createImageBitmap(input, {
+                resizeWidth: Math.min(h, Math.max(1, Math.round(w * scale))),
+                resizeQuality: 'high',
+              })
+            : await createImageBitmap(input)
       } catch {}
     }
     if (!source) {
@@ -1634,8 +1759,16 @@ const ModelClient = (() => {
       close()
       fail(tooLarge)
     }
-    const rotated = (w > h) !== (width > height)
-    return { source, width, height, originalWidth: rotated ? h : w, originalHeight: rotated ? w : h, close, heif }
+    const rotated = w > h !== width > height
+    return {
+      source,
+      width,
+      height,
+      originalWidth: rotated ? h : w,
+      originalHeight: rotated ? w : h,
+      close,
+      heif,
+    }
   }
   async function photoPreview(photo) {
     try {
@@ -2268,7 +2401,7 @@ const ModelClient = (() => {
     })
   }
 
-  // OOXML uses ZIP. Only the requested XML parts are inflated; no archive
+  // OOXML uses ZIP. Only requested XML and eligible images are inflated. No archive
   // entries are written to disk. Check actual decompressed bytes as they arrive.
   const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
     for (let i = 0; i < 8; i++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1
@@ -2333,7 +2466,7 @@ const ModelClient = (() => {
       index = next
     }
     if (index !== stop) bad()
-    async function xml(name) {
+    async function binary(name) {
       const entry = files.get(name)
       if (!entry) fail('缺失 Office 文档组件，请检查文件格式。')
       const { offset, crc, method, size, packed } = entry
@@ -2374,6 +2507,10 @@ const ModelClient = (() => {
         bytes = output.subarray(0, writer)
       } else if (method !== 0) fail('文档使用了不支持的压缩方法。')
       if (bytes.length !== size || crc32(bytes) !== crc) bad()
+      return bytes
+    }
+    async function xml(name) {
+      const bytes = await binary(name)
       let text
       try {
         text =
@@ -2393,7 +2530,7 @@ const ModelClient = (() => {
       if (tree.getElementsByTagNameNS('*', 'parsererror').length) fail('Office 文件中的 XML 无效。')
       return tree
     }
-    return { names: [...files.keys()], has: (name) => files.has(name), xml }
+    return { names: [...files.keys()], has: (name) => files.has(name), xml, binary }
   }
   const nodes = (root, tag) => (root ? Array.from(root.getElementsByTagNameNS('*', tag)) : [])
   const first = (root, tag) => root?.getElementsByTagNameNS('*', tag)[0]
@@ -2423,12 +2560,74 @@ const ModelClient = (() => {
     return rels
   }
 
+  // Never walk the media folder as a gallery. It can contain deleted or
+  // cropped originals, slide masters, notes and other non-visible material.
+  function visiblePictures(shapes, rels, warn, bounds) {
+    const map = new Map()
+    const skip = () => warn('部分嵌图经过裁剪、隐藏、特殊排版或格式不支持，未附原图。可用导出的 PDF 核对。')
+    for (const pic of nodes(shapes, 'pic')) {
+      const fill = child(pic, 'blipFill')
+      const blip = child(fill, 'blip')
+      const media = rels.get(attr(blip, 'embed'))
+      if (!media || !/^(?:word|ppt)\/media\/[^/]+\.(?:png|jpe?g|webp)$/i.test(media)) {
+        skip()
+        continue
+      }
+      const prop = child(pic, 'spPr')
+      const transform = child(prop, 'xfrm')
+      const rect = child(fill, 'srcRect')
+      const hidden = attr(first(pic, 'cNvPr'), 'hidden')
+      const geom = attr(child(prop, 'prstGeom'), 'prst')
+      const more = Array.from(blip.children).some((node) => node.localName !== 'extLst')
+      let safe =
+        !more &&
+        !['true', '1'].includes(hidden) &&
+        (!geom || geom === 'rect') &&
+        !child(prop, 'custGeom') &&
+        !child(fill, 'tile') &&
+        !(rect && ['l', 't', 'r', 'b'].some((side) => Number(attr(rect, side) || 0) !== 0)) &&
+        !['rot', 'flipH', 'flipV'].some((k) => !['', '0', 'false'].includes(attr(transform, k) || ''))
+      for (
+        let parent = pic.parentElement;
+        safe && parent && parent !== shapes;
+        parent = parent.parentElement
+      ) {
+        if (
+          ['del', 'moveFrom', 'Fallback', 'grpSp', 'object', 'AlternateContent'].includes(parent.localName) ||
+          (parent.localName === 'r' && (first(parent, 'vanish') || first(parent, 'webHidden'))) ||
+          ['true', '1'].includes(attr(child(parent, 'docPr'), 'hidden'))
+        )
+          safe = false
+      }
+      if (bounds) {
+        const off = child(transform, 'off'),
+          ext = child(transform, 'ext')
+        const x = Number(attr(off, 'x')),
+          y = Number(attr(off, 'y'))
+        const w = Number(attr(ext, 'cx')),
+          h = Number(attr(ext, 'cy'))
+        safe =
+          safe &&
+          pic.parentElement === shapes &&
+          x >= 0 &&
+          y >= 0 &&
+          w > 0 &&
+          h > 0 &&
+          x + w <= bounds.width &&
+          y + h <= bounds.height
+      }
+      if (safe) map.set(pic, media)
+      else skip()
+    }
+    return map
+  }
+
   // Convert Office Math into explicit grouping rather than flattening 1/2 to 12.
-  function officeText(el, depth = 0) {
+  function officeText(el, depth = 0, picture) {
     if (!el) return ''
     if (depth > 80) fail('Office 文档嵌套过深。')
     const key = el.localName
-    const text = (x) => officeText(x, depth + 1)
+    const text = (x) => officeText(x, depth + 1, picture)
     const field = (name) => text(child(el, name))
     const inside = (sep = '') => Array.from(el.children, text).join(sep)
     switch (key) {
@@ -2449,6 +2648,30 @@ const ModelClient = (() => {
       case 'fallback':
       case 'Fallback':
         return ''
+      case 'pic':
+        return picture?.(el) || ''
+      case 'acc': {
+        const mark = attr(first(el, 'chr'), 'val') || '\u0302'
+        const accent = {
+          '\u20d7': 'vec',
+          '\u0302': 'hat',
+          '\u0307': 'dot',
+          '\u0308': 'ddot',
+          '\u0303': 'tilde',
+        }[mark]
+        return (accent || 'accent[' + mark + ']') + '(' + field('e') + ')'
+      }
+      case 'bar':
+        return (attr(first(el, 'pos'), 'val') === 'bot' ? 'underline(' : 'overline(') + field('e') + ')'
+      case 'func':
+        return field('fName') + '(' + field('e') + ')'
+      case 'sPre':
+        return '_(' + field('sub') + ')^(' + field('sup') + ')' + field('e')
+      case 'eqArr':
+        return Array.from(el.children)
+          .filter((t) => t.localName === 'e')
+          .map(text)
+          .join('\n')
       case 'f':
         return '(' + field('num') + ')/(' + field('den') + ')'
       case 'sSup':
@@ -2526,22 +2749,39 @@ const ModelClient = (() => {
     }
   }
 
-  async function readOffice(file, kind, { add, warn, progress }) {
-    const zip = await officePackage(file)
+  async function readOffice(file, kind, { add, warn, progress }, opened) {
+    const zip = opened || (await officePackage(file))
     const paths = zip.names
-    if (paths.some((path) => /\/media\/[^/]+$/.test(path)))
+    if (kind === 'xlsx' && paths.some((path) => /\/media\/[^/]+$/.test(path)))
       warn('内嵌图片未转写。若图形或扫描文字影响理解，请另存为 PDF 或选择原图。')
     if (kind === 'docx') {
       const doc = await zip.xml('word/document.xml')
       const body = first(doc, 'body')
       if (!body) fail('DOCX 未找到正文。')
-      const raw = officeText(body)
-      if (!raw.trim()) fail('DOCX 中没有可提取的正文。扫描或图片文档请另存为 PDF。')
+      const rels = await relationships(zip, 'word/document.xml')
+      const media = visiblePictures(body, rels, warn)
+      const names = []
+      // Internal markers are impossible in source XML. Remove them before
+      // splitting, so existing Word citations keep their text offsets.
+      const raw = officeText(body, 0, (el) => {
+        if (!media.has(el)) return ''
+        names.push(media.get(el))
+        return '\x01' + (names.length - 1) + '\x02'
+      })
+      if (!raw.trim()) fail('DOCX 中没有可提取的正文或可用嵌图，请另存为 PDF。')
       let sectionNumber = 1
       const breaks = raw.split(/\f+/)
-      for (const section of breaks) {
-        let at = 0
-        while (at < section.length) {
+      for (const original of breaks) {
+        const positions = []
+        let removed = 0
+        const section = original.replace(/\x01(\d+)\x02/g, (match, id, offset) => {
+          positions.push({ at: offset - removed, name: names[Number(id)] })
+          removed += match.length
+          return ''
+        })
+        let at = 0,
+          index = 0
+        while (at < section.length || index < positions.length) {
           let end = Math.min(section.length, at + 20000)
           if (end < section.length) {
             const boundary = section.lastIndexOf('\n', end)
@@ -2549,9 +2789,12 @@ const ModelClient = (() => {
             end = leftSafe(section, end)
           }
           const part = section.slice(at, end).trim()
-          if (part) {
+          const figures = []
+          while (index < positions.length && (positions[index].at < end || end === section.length))
+            figures.push(positions[index++].name)
+          if (part || figures.length) {
             const label = '正文片段 ' + sectionNumber++
-            add(label, part)
+            add(label, part, false, figures)
           }
           at = end
         }
@@ -2563,6 +2806,8 @@ const ModelClient = (() => {
     const main = slide ? 'ppt/presentation.xml' : 'xl/workbook.xml'
     const list = await zip.xml(main),
       rel = await relationships(zip, main)
+    const size = slide && first(list, 'sldSz')
+    const bounds = slide && { width: Number(attr(size, 'cx')), height: Number(attr(size, 'cy')) }
     const ordered = nodes(list, slide ? 'sldId' : 'sheet').map((el) => {
       const id = Array.from(el.attributes).find((a) => a.localName === 'id' && a.namespaceURI)?.value
       return {
@@ -2597,6 +2842,7 @@ const ModelClient = (() => {
       const { path, name, hidden } = ordered[index]
       const tree = await zip.xml(path)
       let text = '',
+        figures = [],
         label
       if (slide) {
         label = `第 ${index + 1} 张幻灯片`
@@ -2606,7 +2852,10 @@ const ModelClient = (() => {
         }
         const shapes = first(tree, 'spTree')
         text = officeText(shapes).trim()
-        const notesPath = [...(await relationships(zip, path)).values()].find((path) =>
+        const rels = await relationships(zip, path)
+        if (!['0', 'false'].includes(attr(tree.documentElement, 'show')))
+          figures = [...visiblePictures(shapes, rels, warn, bounds).values()]
+        const notesPath = [...rels.values()].find((path) =>
           /^ppt\/notesSlides\/notesSlide\d+\.xml$/.test(path),
         )
         if (notesPath) {
@@ -2623,7 +2872,7 @@ const ModelClient = (() => {
             warn('已提取演讲者备注，提问前请核对引用片段。')
           }
         }
-        if (!text) warn('部分幻灯片未读到文字，请将图片类幻灯片导出为 PDF 或图片。')
+        if (!text && !figures.length) warn('部分幻灯片未读到文字或可用嵌图，请对照 PDF 原页。')
       } else {
         label = '工作表 ' + (name || index + 1) + (hidden ? '（隐藏）' : '')
         if (hidden) warn('文档中有隐藏工作表，已标注。请在提问前核对引用。')
@@ -2658,13 +2907,13 @@ const ModelClient = (() => {
           if (line) text += line + '\n'
         }
       }
-      add(label, text.trim())
+      add(label, text.trim(), false, figures)
       progress(index + 1, ordered.length, label)
       if (index % 6 === 5) await tick()
     }
   }
 
-  globalThis.Materials = Object.freeze({ read, pageImage, select, scope, calendar })
+  globalThis.Materials = Object.freeze({ read, pageImage, pageImages, imageBand, select, scope, calendar })
 })()
 
 ;
@@ -2719,6 +2968,9 @@ const ModelClient = (() => {
         label: (str(l.label, 80) || str(l.expr ?? l.expression, 80)).trimEnd(),
         expr: expression(l.expr ?? l.expression),
         style: choice(l.style, ['line', 'area', 'stem', 'bars'], 'line'),
+        ...(l.spacing != null && ['stem', 'bars'].includes(l.style)
+          ? { spacing: expression(l.spacing) }
+          : {}),
       }))
     const metrics = arr(s.metrics, 10)
       .map(obj)
@@ -4050,12 +4302,24 @@ const ModelClient = (() => {
         fail('样式应为 ' + choices.join('、') + ' 之一。')
       return v.style || 'line'
     }
-    const curves = array('curves', 12, (v) => ({
-      label: label(v),
-      style: style(v, ['line', 'area', 'bars', 'stem']),
-      expr: v.expr,
-      ...formula(v.expr),
-    }))
+    const gridNames = new Set(params.map((v) => v.key))
+    const curves = array('curves', 12, (v) => {
+      const discrete = v.style === 'stem' || v.style === 'bars'
+      if (v.spacing != null && !discrete) fail('只有离散图形支持采样间隔。')
+      const grid = v.spacing != null ? imported(v.spacing, gridNames) : null
+      if (grid) {
+        const value = grid.run(Object.fromEntries(params.map((p) => [p.key, p.value])))
+        if (!bounded(value) || value <= 0) fail('采样间隔须为有限正数。')
+      }
+      return {
+        label: label(v),
+        style: style(v, ['line', 'area', 'bars', 'stem']),
+        expr: v.expr,
+        ...formula(v.expr),
+        integers: discrete,
+        ...(grid ? { grid, spacing: v.spacing } : {}),
+      }
+    })
     const pathNames = new Set([...params.map((p) => p.key), 't'])
     const fieldNames = new Set([...names, 'y'])
     const paths = array('paths', 6, (v) => {
@@ -4195,6 +4459,89 @@ const ModelClient = (() => {
     return true
   }
 
+  // Preserve the actual subscript in a point's short on-plot caption.
+  // Keep longer descriptions in the key next to their live coordinates.
+  function pointSymbol(label) {
+    const t = String(label || '').trim()
+    return (
+      t.match(/^([A-Z](?:_?[0-9₀-₉]{1,2})?)(?=$|[\s(（:：]|[\u4e00-\u9fff])/)?.[1] ||
+      t.match(/(?:点|圆心|中心|原点|顶点)\s*([A-Z](?:_?[0-9₀-₉]{1,2})?)(?=$|[\s(（:：])/)?.[1] ||
+      ''
+    )
+  }
+
+  // Fit the initial view once, using the compiled shape expressions. Later
+  // zooms and pans stay under the student's control. A bounded sweep gives
+  // stable scale while dragging, without treating a probe as a parameter.
+  function geometryBounds(raw) {
+    if (
+      !raw.equal ||
+      !raw.shapes?.length ||
+      raw.curves?.length ||
+      raw.series?.length ||
+      raw.paths?.length ||
+      raw.fields?.length ||
+      raw.surface ||
+      raw.ode ||
+      raw.shapes.some((s) =>
+        ['x', 'y', 'x2', 'y2', 'r'].some((k) => /\b(?:x|sum|diff|integral)\b/.test(s[k])),
+      )
+    )
+      return null
+    const spec = prepare(raw)
+    const params = spec.params
+    const base = Object.fromEntries(params.map((p) => [p.key, p.value]))
+    const samples = [base]
+    if (params.length && params.length <= 3) {
+      // Include mixed corners, not just the all-low and all-high cases.
+      const steps = [0, 64, 8, 4][params.length]
+      let grid = [{}]
+      for (const p of params) {
+        const count = Math.min(steps, Math.ceil((p.max - p.min) / p.step))
+        const axis = new Set([p.min, p.max])
+        for (let i = 1; i < count; i++) {
+          const n = Math.round(((p.max - p.min) / p.step) * (i / count))
+          axis.add(clamp(p.min + n * p.step, p.min, p.max))
+        }
+        grid = grid.flatMap((v) => Array.from(axis, (x) => ({ ...v, [p.key]: x })))
+      }
+      samples.push(...grid)
+    }
+    for (const p of params) samples.push({ ...base, [p.key]: p.min }, { ...base, [p.key]: p.max })
+    let left = Infinity,
+      right = -Infinity,
+      bottom = Infinity,
+      top = -Infinity
+    for (const state of samples) {
+      for (const s of spec.shapes) {
+        const v = Object.fromEntries(s.fields.map(([key, run]) => [key, run(state)]))
+        if (!Object.values(v).every(bounded) || v.r < 0) continue
+        const { x, y, r = 0, x2 = x, y2 = y } = v
+        left = Math.min(left, x - r, x2)
+        right = Math.max(right, x + r, x2)
+        bottom = Math.min(bottom, y - r, y2)
+        top = Math.max(top, y + r, y2)
+      }
+    }
+    const pad = Math.max(right - left, top - bottom) * 0.05
+    if (!bounded(pad) || pad <= 0) return null
+    const bounds = {
+      xMin: Math.min(spec.xMin, left - pad),
+      xMax: Math.max(spec.xMax, right + pad),
+      yMin: Math.min(spec.yMin ?? bottom - pad, bottom - pad),
+      yMax: Math.max(spec.yMax ?? top + pad, top + pad),
+    }
+    // A pole near a sampled parameter must not shrink the intended drawing
+    // to a point. Keep the author's window for such ill-conditioned scenes.
+    if (
+      !Object.values(bounds).every(bounded) ||
+      bounds.xMax - bounds.xMin > (spec.xMax - spec.xMin) * 1000 ||
+      bounds.yMax - bounds.yMin > (spec.yMax - spec.yMin) * 1000
+    )
+      return null
+    return Object.entries(bounds).some(([k, v]) => spec[k] !== v) ? bounds : null
+  }
+
   const digits = (n) =>
     !finite(n)
       ? '未定义'
@@ -4210,15 +4557,18 @@ const ModelClient = (() => {
   const px = (n) => +clamp(n, -1e6, 1e6).toFixed(3)
   const sequence = (n, fn) => Array.from({ length: n }, (_, i) => fn(i))
   // The checker, renderer and CSV use exactly the same numerical grid.
-  // A long discrete sequence may be thinned, never resampled at fractions.
+  // Indices are integers even when the horizontal axis is physical time.
+  // Thin long sequences on the original grid, never between its samples.
   function curveSamples(curves, values, start, end) {
     const state = { ...values, x: 0 },
       sampled = new Map()
     const heavy = Math.max(1, curves.filter((c) => c.cost).length)
     return curves.map((c) => {
-      const key = c.expr + '|' + c.style
+      const key = c.expr + '|' + c.style + '|' + (c.spacing || '')
       if (sampled.has(key)) return { ...sampled.get(key), label: c.label }
       const integers = c.style === 'stem' || c.style === 'bars'
+      const step = c.grid ? c.grid.run(values) : 1
+      const invalidStep = !bounded(step) || step <= 0
       const complexity = Math.max(
         1,
         ...[start, (start + end) / 2, end].map((x) => c.estimate({ ...values, x })),
@@ -4233,14 +4583,22 @@ const ModelClient = (() => {
         sparse = false,
         unresolved = false
       if (integers) {
-        const lo = Math.ceil(start),
-          hi = Math.floor(end)
+        const index = (x) => {
+          const pos = x / step,
+            nearest = Math.round(pos)
+          return Math.abs(pos - nearest) <= Math.min(1e-6, Number.EPSILON * 4 * Math.max(1, Math.abs(pos)))
+            ? nearest
+            : pos
+        }
+        const lo = invalidStep ? NaN : Math.ceil(index(start)),
+          hi = invalidStep ? NaN : Math.floor(index(end))
         const count = Number.isSafeInteger(lo) && Number.isSafeInteger(hi) && hi >= lo ? hi - lo + 1 : 0
         const n = Math.min(count, 1025, cap)
         sparse = n < count
-        points = sequence(n, (i) =>
-          sample(n === count ? lo + i : i === n - 1 ? hi : lo + Math.round((hi - lo) * (i / (n - 1)))),
-        )
+        points = sequence(n, (i) => {
+          const k = n === count ? lo + i : i === n - 1 ? hi : lo + Math.round((hi - lo) * (i / (n - 1)))
+          return sample(clamp(k * step, start, end))
+        })
       } else {
         const n = c.cost ? Math.min(129, cap - (cap % 2 === 0 ? 1 : 0)) : 513
         const limit = Math.min(
@@ -4286,7 +4644,7 @@ const ModelClient = (() => {
           )
         }
       }
-      const row = { ...c, points, integers, sparse, unresolved }
+      const row = { ...c, points, integers, sparse, unresolved, step, invalidStep }
       sampled.set(key, row)
       return row
     })
@@ -5250,9 +5608,58 @@ const ModelClient = (() => {
     return { paint, bind, handle, csv, set, read: () => ({ ...camera }) }
   }
 
+  // A slider can serve as the common probe only when its range is the
+  // horizontal domain and the readout is the same function after variable
+  // substitution. Matching one or two sampled values would not prove this.
+  function readoutAxes(spec) {
+    const curves = spec.curves
+    if (
+      spec.ode ||
+      spec.surface ||
+      spec.paths.length ||
+      spec.fields.length ||
+      spec.series.length ||
+      spec.shapes.length ||
+      !curves.length ||
+      curves.some((c) => c.style !== 'line')
+    )
+      return { units: [] }
+    const compact = (s) => s.replace(/\s+/g, '')
+    const match = (key, metric) =>
+      compact(metric.expr.replace(/\b[A-Za-z]\w*\b/g, (v) => (v === key ? 'x' : v)))
+    const seen = (s, key) => s.match(/\b[A-Za-z]\w*\b/g)?.includes(key)
+    const candidates = spec.params.filter(
+      (p) =>
+        p.min === spec.xMin &&
+        p.max === spec.xMax &&
+        !curves.some((c) => seen(c.expr, p.key)) &&
+        spec.metrics.some(
+          (m) =>
+            seen(m.expr, p.key) &&
+            /探针|读数位置|取值点|观测点|probe/i.test(p.label + ' ' + m.label) &&
+            curves.some((c) => seen(c.expr, 'x') && compact(c.expr) === match(p.key, m)),
+        ),
+    )
+    const probe = candidates.length === 1 ? candidates[0] : null
+    const units = curves.map((c) => {
+      const related = spec.metrics.filter(
+        (m) =>
+          m.unit &&
+          seen(c.expr, 'x') &&
+          (compact(c.expr) === compact(m.expr) || (probe && compact(c.expr) === match(probe.key, m))),
+      )
+      return related.length && related.every((m) => m.unit === related[0].unit) ? related[0].unit : ''
+    })
+    return {
+      probe,
+      units,
+      separate: !spec.equal && units.length <= 4 && units.every(Boolean) && new Set(units).size > 1,
+    }
+  }
   let instance = 0
   function mount(container, raw, initialValues = {}, onChange) {
     const spec = prepare(raw)
+    const { probe: linked, units, separate } = readoutAxes(spec)
     const id = 'mathscene-' + ++instance
     const values = Object.fromEntries(spec.params.map((p) => [p.key, p.value]))
     const primary = spec.paths[0],
@@ -5273,7 +5680,7 @@ const ModelClient = (() => {
     const active = spec.params.filter((p) => !spec.unused.includes(p.key))
     const playable = primary ? [time, ...active] : timeline ? [timeline, ...active] : active
     const initialProbe = () => ({
-      x: (spec.xMin + spec.xMax) / 2,
+      x: linked ? values[linked.key] : (spec.xMin + spec.xMax) / 2,
       y: plane ? (spec.yMin + spec.yMax) / 2 : null,
       ...(primary ? { t: primary.min } : {}),
     })
@@ -5285,7 +5692,8 @@ const ModelClient = (() => {
         b = path.y.run(state)
       return bounded(a) && bounded(b) ? [a, b] : [null, null]
     }
-    let fieldRows = [],
+    let drawnShapes = [],
+      fieldRows = [],
       fieldMemo = '',
       fieldTruncated = false
     let solution = null,
@@ -5377,6 +5785,7 @@ const ModelClient = (() => {
     const initial = unwrap(initialValues)
     check(initial)
     if (finite(initialValues?.probe?.x)) probe.x = clamp(initialValues.probe.x, start, end)
+    if (linked && !finite(initial?.[linked.key])) values[linked.key] = probe.x
     if (finite(initialValues?.probe?.y))
       probe.y = plane ? clamp(initialValues.probe.y, spec.yMin, spec.yMax) : initialValues.probe.y
     if (primary && finite(initialValues?.probe?.t))
@@ -5465,7 +5874,7 @@ const ModelClient = (() => {
       )
     }
     const recalc = () => {
-      const key = JSON.stringify([values, start, end])
+      const key = JSON.stringify([linked ? { ...values, [linked.key]: null } : values, start, end])
       if (memo === key) return
       memo = key
       solve()
@@ -5509,6 +5918,14 @@ const ModelClient = (() => {
     }
     function draw(emit = true) {
       if (destroyed) return
+      if (linked) {
+        probe.x = values[linked.key]
+        if (probe.x < start || probe.x > end) {
+          const span = end - start
+          start = clamp(probe.x - span / 2, spec.xMin, spec.xMax - span)
+          end = start + span
+        }
+      }
       synchronize()
       if (surfaceUI) {
         const display = surfaceUI.paint()
@@ -5528,9 +5945,9 @@ const ModelClient = (() => {
       }
       if (!primary && !plane && rows[0]?.integers && rows[0].points.length) {
         const row = rows[0]
-        probe.x = row.sparse
-          ? row.points.reduce((a, b) => (Math.abs(b[0] - probe.x) <= Math.abs(a[0] - probe.x) ? b : a))[0]
-          : clamp(Math.round(probe.x), row.points[0][0], row.points.at(-1)[0])
+        probe.x = row.points.reduce((a, b) =>
+          Math.abs(b[0] - probe.x) <= Math.abs(a[0] - probe.x) ? b : a,
+        )[0]
       }
       work = budget(1_100_000)
       const dark = document.documentElement.dataset.theme === 'dark'
@@ -5540,7 +5957,9 @@ const ModelClient = (() => {
         panel = dark ? '#17282f' : '#f7fafb',
         grid = dark ? '#34484f' : '#d5e2e5'
       const W = clamp(Math.round(plot.clientWidth || 740), 300, 1500),
-        H = clamp(Math.round(W * 0.48), 290, 500)
+        H = separate
+          ? Math.round(clamp(W * 0.28, 182, 255)) * rows.length + 46
+          : clamp(Math.round(W * 0.48), 290, 500)
       let L = W < 430 ? 55 : 70,
         R = W - 23,
         T = 35,
@@ -5572,6 +5991,7 @@ const ModelClient = (() => {
           return { ...s, ...v }
         })
         .filter(Boolean)
+      drawnShapes = shapes
       const ys = []
       let undefinedCount = 0,
         clipped = 0
@@ -5634,7 +6054,6 @@ const ModelClient = (() => {
       }
       const X = (x) => px(L + ((x - start) / span) * (R - L)),
         Y = (y) => px(B - ((y - yMin) / (yMax - yMin)) * (B - T))
-      const P = (x, y) => X(x) + ',' + Y(y)
       mapping = { W, H, L, R, T, B, start, end, yMin, yMax }
       const line = (x1, y1, x2, y2, c = ink, w = 1, extra = '') =>
         `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${c}" stroke-width="${w}" ${extra}/>`
@@ -5648,8 +6067,51 @@ const ModelClient = (() => {
       for (const v of ticks(yMin, yMax, Math.max(2, Math.floor((B - T) / 48))))
         axes += line(L, Y(v), R, Y(v), v === 0 ? ink : grid) + label(L - 7, Y(v) + 4, tick(v), 'end')
       const region = { x: L - side, y: T, width: R - L + 2 * side, height: B - T }
+      // Use separate vertical axes when exact formula matches expose
+      // different units. All panels share one horizontal coordinate.
+      const panels = []
+      if (separate) {
+        const h = (B - T + 36) / rows.length
+        axes = label(W - 10, H - 9, short(spec.xLabel), 'end')
+        clipped = 0
+        for (const [i, row] of rows.entries()) {
+          const top = T + i * h,
+            bottom = top + h - 36
+          let lo = Infinity,
+            hi = -Infinity
+          for (const [x, y] of row.points)
+            if (x >= start && x <= end && finite(y)) {
+              lo = Math.min(lo, y)
+              hi = Math.max(hi, y)
+            }
+          if (!finite(lo)) {
+            lo = -1
+            hi = 1
+          }
+          const margin = (hi - lo) * 0.08 || Math.max(0.01, Math.abs(lo) * 0.1)
+          lo -= margin
+          hi += margin
+          const map = (y) => px(bottom - ((y - lo) / (hi - lo)) * (bottom - top))
+          panels.push({ map, lo, hi })
+          axes +=
+            `<g data-sc-scale="${i}">` +
+            label(10, top - 13, short(row.label + ' (' + units[i] + ')'), 'start', color(i))
+          for (const v of ticks(start, end, Math.max(2, Math.floor((R - L) / 74)))) {
+            axes += line(X(v), top, X(v), bottom, v === 0 ? ink : grid)
+            if (i === rows.length - 1) axes += label(X(v), B + 18, tick(v))
+          }
+          for (const v of ticks(lo, hi, Math.max(2, Math.floor((bottom - top) / 40))))
+            axes +=
+              line(L, map(v), R, map(v), v === 0 ? ink : grid) + label(L - 7, map(v) + 4, tick(v), 'end')
+          axes += '</g>'
+        }
+      }
       let broken = 0
       const plotRow = (row, i) => {
+        const axis = panels[i]
+        const toY = axis?.map || Y
+        const height = axis ? axis.hi - axis.lo : yMax - yMin
+        const P = (x, y) => X(x) + ',' + toY(y)
         const c = color(i),
           pts = row.points,
           style = row.style
@@ -5661,7 +6123,7 @@ const ModelClient = (() => {
             return `<path d="${d}" fill="none" stroke="${c}" stroke-linecap="round" stroke-width="5" opacity=".8"/>`
           }
           return pts
-            .map(([x, y]) => (finite(y) && x >= start && x <= end ? dot(X(x), Y(y), c, 3.2) : ''))
+            .map(([x, y]) => (finite(y) && x >= start && x <= end ? dot(X(x), toY(y), c, 3.2) : ''))
             .join('')
         }
         if (style === 'stem' || style === 'bars') {
@@ -5701,7 +6163,7 @@ const ModelClient = (() => {
               broken++
             }
           }
-          if (!split && row.run && last && Math.abs(y - last[1]) > (yMax - yMin) * 0.48) {
+          if (!split && row.run && last && Math.abs(y - last[1]) > height * 0.48) {
             const mid = row.run({ ...values, x: (last[0] + x) / 2 })
             if (!finite(mid) || Math.abs(mid - (last[1] + y) / 2) > 0.15 * Math.abs(y - last[1])) {
               split = true
@@ -5718,7 +6180,7 @@ const ModelClient = (() => {
         if (current.length) segments.push(current)
         return segments
           .map((s) => {
-            if (s.length === 1) return dot(X(s[0][0]), Y(s[0][1]), c)
+            if (s.length === 1) return dot(X(s[0][0]), toY(s[0][1]), c)
             const path = 'M' + s.map(([x, y]) => P(x, y)).join(' L')
             const area =
               style === 'area'
@@ -5731,6 +6193,11 @@ const ModelClient = (() => {
           })
           .join('')
       }
+      // Give named outlines their own key. Putting a circle's long caption
+      // at its centre otherwise covers points and coincident line endpoints.
+      const shapeLegend = []
+      const captions = []
+      const annotateSeparately = spec.equal && shapes.filter((s) => s.label).length > 1
       const plotShape = (s, i) => {
         const c = color(rows.length + spec.fields.length + i),
           a = X(s.x),
@@ -5752,14 +6219,43 @@ const ModelClient = (() => {
           inked = `<ellipse cx="${a}" cy="${b}" rx="${px((s.r / span) * (R - L))}" ry="${px((s.r / (yMax - yMin)) * (B - T))}" stroke="${c}" stroke-width="2" fill="${c}" fill-opacity=".08"/>`
         if (s.kind === 'rect')
           inked = `<rect x="${Math.min(a, u)}" y="${Math.min(b, v)}" width="${Math.abs(a - u)}" height="${Math.abs(b - v)}" stroke="${c}" stroke-width="2" fill="${c}" fill-opacity=".12"/>`
-        if (s.label && u >= L && u <= R && v >= T && v <= B)
-          inked += label(
-            u > R - 60 ? u - 7 : u + 7,
-            v < T + 18 ? v + 16 : v - 7,
-            s.label,
-            u > R - 60 ? 'end' : 'start',
-            c,
-          )
+        if (s.label) {
+          const namedPoint = s.kind === 'point' && spec.equal
+          const caption = namedPoint ? pointSymbol(s.label) || s.label : s.label
+          const width = Array.from(caption).reduce((n, ch) => n + (/[\x00-\x7f]/.test(ch) ? 8 : 13), 2)
+          const inView = u >= L && u <= R && v >= T && v <= B
+          const inline = inView && (!annotateSeparately || s.kind === 'point' || s.kind === 'label')
+          let drawn = false
+          if (inline) {
+            for (const [X0, Y0] of [
+              [u + 7, v - 9],
+              [u - width - 7, v - 9],
+              [u + 7, v + 19],
+              [u - width - 7, v + 19],
+              [u - width / 2, v - 9],
+              [u - width / 2, v + 19],
+            ]) {
+              const x0 = clamp(X0, L + 1, R - width - 1),
+                x1 = x0 + width,
+                y0 = Y0 - 12,
+                y1 = Y0 + 4
+              if (
+                x0 < L ||
+                x1 > R ||
+                y0 < T ||
+                y1 > B ||
+                captions.some((d) => x0 < d.x1 + 3 && x1 > d.x0 - 3 && y0 < d.y1 + 2 && y1 > d.y0 - 2)
+              )
+                continue
+              captions.push({ x0, x1, y0, y1, svg: label(x0, Y0, caption, 'start', c) })
+              drawn = true
+              break
+            }
+          }
+          if (namedPoint)
+            shapeLegend.push({ label: s.label + ' (' + digits(s.x) + ', ' + digits(s.y) + ')', c })
+          else if (!drawn && (inView || s.kind !== 'label')) shapeLegend.push({ label: s.label, c })
+        }
         return inked
       }
       // Sample a regular lattice in data coordinates. Arrow lengths are normalized
@@ -5852,7 +6348,12 @@ const ModelClient = (() => {
               Math.abs(p[0] - probe.x) < Math.abs(best[0] - probe.x) ? p : best,
             )
           else x = null
-          if (finite(y)) cursor += dot(X(x), Y(y), color(i), 4.3)
+          if (finite(y)) {
+            const axis = panels[i]
+            if (!axis || (y >= axis.lo && y <= axis.hi))
+              cursor += dot(X(x), (axis?.map || Y)(y), color(i), 4.3)
+            else clipped++
+          }
         }
         return { x, y: numberOrNull(y), label: row.label, path: row.path }
       })
@@ -5882,17 +6383,26 @@ const ModelClient = (() => {
           .map((r, i) => [r, i])
           .sort(([a], [b]) => layers[a.style] - layers[b.style])
           .map(([r, i]) => plotRow(r, i))
-          .join('') + shapes.map(plotShape).join('')
+          .join('') +
+        shapes
+          .map((s, i) => [s, i])
+          .sort(([a], [b]) => Number(a.kind === 'point') - Number(b.kind === 'point'))
+          .map(([s, i]) => plotShape(s, i))
+          .join('')
       plot.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${html(spec.title)}" font-family="Microsoft YaHei, sans-serif" font-size="12">
         <title>${html(spec.title)}</title><rect width="100%" height="100%" rx="10" fill="${panel}"/>
         <defs><clipPath id="${id}-clip"><rect x="${region.x - 2}" y="${region.y - 2}" width="${region.width + 4}" height="${region.height + 4}"/></clipPath></defs>
-        ${axes}<g clip-path="url(#${id}-clip)">${unsolved}${fieldSVG}${tracks}${cursor}</g></svg>`
+        ${axes}<g clip-path="url(#${id}-clip)">${unsolved}${fieldSVG}${tracks}${cursor}${captions.map((d) => d.svg).join('')}</g></svg>`
       plot.setAttribute('aria-valuemin', primary ? primary.min : start)
       plot.setAttribute('aria-valuemax', primary ? primary.max : end)
       plot.setAttribute('aria-valuenow', primary ? probe.t : probe.x)
       plot.setAttribute('aria-valuetext', 'x = ' + digits(probe.x) + '，y = ' + digits(probe.y))
       find('.sc-legend').innerHTML = [...rows, ...spec.fields]
-        .map((r, i) => `<span style="color:${color(i)}">● ${html(r.label)}</span>`)
+        .map(
+          (r, i) =>
+            `<span style="color:${color(i)}">● ${html(r.label)}${units[i] ? ' · ' + html(units[i]) : ''}</span>`,
+        )
+        .concat(shapeLegend.map((s) => `<span style="color:${s.c}">● ${html(s.label)}</span>`))
         .join('')
       find('.sc-tip').textContent =
         '探针 x = ' +
@@ -5908,7 +6418,7 @@ const ModelClient = (() => {
         probeRows
           .map(
             (r, i) =>
-              `<span style="color:${color(i)}">${html(r.label)}${r.path ? ' (' + digits(r.x) + ', ' + digits(r.y) + ')' : (r.x !== probe.x ? ' @ ' + digits(r.x) : '') + ' = ' + digits(r.y)}</span>`,
+              `<span style="color:${color(i)}">${html(r.label)}${r.path ? ' (' + digits(r.x) + ', ' + digits(r.y) + ')' : (r.x !== probe.x ? ' @ ' + digits(r.x) : '') + ' = ' + digits(r.y)}${units[i] ? ' ' + html(units[i]) : ''}</span>`,
           )
           .join('') +
         arrows
@@ -5920,12 +6430,18 @@ const ModelClient = (() => {
       const over = work.exhausted || truncated || fieldTruncated
       work = null
       find('.sc-status').textContent = [
+        separate ? '各图横轴相同，纵轴单位与刻度不同，请分别读数' : '',
+        linked ? '滑杆与探针已联动' : '',
         over ? '已达到单帧运算上限，部分值未计算，请缩小求和或积分范围' : '',
         rows.some((r) => r.unresolved)
           ? '局部波动超出采样分辨率，相关曲线仅显示独立样本。请放大局部或缩小横轴范围'
           : '',
-        rows.some((r) => r.sparse) ? '整数样本较多，当前仅显示部分整数点。放大局部可查看更多' : '',
-        rows.some((r) => r.integers && !r.points.length) ? '横轴范围内没有可安全表示的整数采样点' : '',
+        rows.some((r) => r.sparse) ? '离散样本较多，当前仅显示部分采样点。放大局部可查看更多' : '',
+        rows.some((r) => r.invalidStep)
+          ? '采样间隔无效，请调节参数使间隔为有限正数'
+          : rows.some((r) => r.integers && !r.points.length)
+            ? '横轴范围内没有可安全表示的采样点'
+            : '',
         undefinedCount ? undefinedCount + ' 个采样值未定义或超范围，已断开' : '',
         fieldMissing ? fieldMissing + ' 个向量未定义，已留空' : '',
         plane ? '等长箭头表示方向，圆点表示零向量' : '',
@@ -5951,12 +6467,22 @@ const ModelClient = (() => {
         ', ' +
         digits(end) +
         ']，' +
-        html(spec.yLabel) +
-        ' ∈ [' +
-        digits(yMin) +
-        ', ' +
-        digits(yMax) +
-        ']。</p>' +
+        (separate
+          ? panels
+              .map(
+                (p, i) =>
+                  html(rows[i].label) +
+                  ' (' +
+                  html(units[i]) +
+                  ') ∈ [' +
+                  digits(p.lo) +
+                  ', ' +
+                  digits(p.hi) +
+                  ']',
+              )
+              .join('，')
+          : html(spec.yLabel) + ' ∈ [' + digits(yMin) + ', ' + digits(yMax) + ']') +
+        '。</p>' +
         spec.params
           .map(
             (p) =>
@@ -5987,7 +6513,9 @@ const ModelClient = (() => {
               r.points.length +
               (r.run
                 ? r.integers
-                  ? ' 个整数采样点'
+                  ? r.grid
+                    ? ' 个离散采样点 · 间隔 ' + html(r.spacing) + ' = ' + digits(r.step)
+                    : ' 个整数采样点'
                   : r.unresolved
                     ? ' 个独立采样点'
                     : ' 个等距采样点'
@@ -6169,13 +6697,14 @@ const ModelClient = (() => {
       }
       const fraction = clamp((mx - m.L) / (m.R - m.L || 1), 0, 1)
       probe.x = start + fraction * (end - start)
+      if (linked) values[linked.key] = clamp(snapTo(linked, probe.x), start, end)
       if (plane || !rows.length)
         probe.y = m.yMax - clamp((my - m.T) / (m.B - m.T || 1), 0, 1) * (m.yMax - m.yMin)
       draw()
     }
     plot.onpointerdown = (e) => {
       if (e.button !== 0 || !e.isPrimary) return
-      if (timeline) stop()
+      if (timeline || linked) stop()
       plot.focus({ preventScroll: true })
       plot.setPointerCapture(e.pointerId)
       activePointer = e.pointerId
@@ -6241,13 +6770,18 @@ const ModelClient = (() => {
         draw()
         return
       }
-      const step = !plane && rows[0]?.integers ? 1 : (end - start) / (e.shiftKey ? 20 : 200)
+      const step = linked
+        ? linked.step * (e.shiftKey ? 10 : 1)
+        : !plane && rows[0]?.integers && !rows[0].invalidStep
+          ? rows[0].step
+          : (end - start) / (e.shiftKey ? 20 : 200)
       probe.x =
         e.key === 'Home'
           ? start
           : e.key === 'End'
             ? end
             : clamp(probe.x + (e.key === 'ArrowLeft' ? -step : step), start, end)
+      if (linked) values[linked.key] = clamp(+probe.x.toPrecision(14), linked.min, linked.max)
       draw()
     }
     controls.forEach(({ p, range, num }) => {
@@ -6288,6 +6822,42 @@ const ModelClient = (() => {
     const csvCell = (v) => {
       const s = String(v ?? '')
       return '"' + (typeof v === 'string' && /^\s*[=+@-]/.test(s) ? "'" : '') + s.replace(/"/g, '""') + '"'
+    }
+    function exportedSVG() {
+      const svg = plot.firstElementChild.cloneNode(true)
+      const legend = find('.sc-legend')
+      if (!surfaceUI && legend.children.length) {
+        const { width, height } = svg.viewBox.baseVal
+        const ctx = document.createElement('canvas').getContext('2d')
+        if (ctx) ctx.font = '12px "Microsoft YaHei", sans-serif'
+        let top = height
+        for (const entry of legend.children) {
+          const write = (value) => {
+            const label = document.createElementNS('http://www.w3.org/2000/svg', 'text')
+            label.setAttribute('x', '12')
+            label.setAttribute('y', String((top += 19)))
+            label.setAttribute('fill', entry.style.color)
+            label.textContent = value
+            svg.append(label)
+          }
+          let line = '',
+            used = 0
+          for (const ch of entry.textContent) {
+            const advance = ctx ? ctx.measureText(ch).width : 13
+            if (used + advance > width - 28 && line) {
+              write(line)
+              line = ''
+              used = 0
+            }
+            line += ch
+            used += advance
+          }
+          if (line) write(line)
+        }
+        svg.setAttribute('height', String(top + 12))
+        svg.setAttribute('viewBox', `0 0 ${width} ${top + 12}`)
+      }
+      return new XMLSerializer().serializeToString(svg)
     }
     function exportPlot(kind) {
       const csv = surfaceUI
@@ -6343,10 +6913,22 @@ const ModelClient = (() => {
                 r.vectors.map(([x, y, u, v]) => ['矢量', r.field.label, x, y, '', '', u, v]),
               ),
             ]
+      if (kind === 'csv' && !surfaceUI && !solution && drawnShapes.length) {
+        csv[0].push('x2', 'y2', '半径')
+        for (let i = 1; i < csv.length; i++) csv[i].push('', '', '')
+        const kindName = {
+          circle: '圆心',
+          line: '线段',
+          rect: '矩形',
+          arrow: '箭头',
+          point: '点',
+          label: '标注',
+        }
+        for (const s of drawnShapes)
+          csv.push([kindName[s.kind], s.label, s.x, s.y, '', '', '', '', s.x2, s.y2, s.r])
+      }
       const data =
-        kind === 'csv'
-          ? '\ufeff' + csv.map((r) => r.map(csvCell).join(',')).join('\r\n')
-          : new XMLSerializer().serializeToString(plot.firstElementChild)
+        kind === 'csv' ? '\ufeff' + csv.map((r) => r.map(csvCell).join(',')).join('\r\n') : exportedSVG()
       const url = URL.createObjectURL(
         new Blob([data], { type: kind === 'csv' ? 'text/csv;charset=utf-8' : 'image/svg+xml;charset=utf-8' }),
       )
@@ -6416,6 +6998,7 @@ const ModelClient = (() => {
         yWindow = null
       }
       Object.assign(probe, next)
+      if (linked) values[linked.key] = probe.x
       draw()
       const moved = axes.some((k) => probe[k] !== next[k])
       if (moved) {
@@ -6473,9 +7056,15 @@ const ModelClient = (() => {
       exportPlot(act)
     }
     surfaceUI?.bind()
+    let resizeFrame = null
     const observer = new ResizeObserver(() => {
-      const next = clamp(Math.round(plot.clientWidth || 740), 300, 1500)
-      if (mapping?.W !== next) draw(false)
+      if (destroyed || resizeFrame !== null) return
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = null
+        if (destroyed) return
+        const next = clamp(Math.round(plot.clientWidth || 740), 300, 1500)
+        if (mapping?.W !== next) draw(false)
+      })
     })
     const theme = new MutationObserver(() => draw(false))
     draw(false)
@@ -6490,6 +7079,8 @@ const ModelClient = (() => {
         stop()
         check(unwrap(next))
         if (finite(next?.probe?.x)) probe.x = clamp(next.probe.x, start, end)
+        if (linked && finite(next?.probe?.x) && !finite(unwrap(next)?.[linked.key]))
+          values[linked.key] = clamp(next.probe.x, spec.xMin, spec.xMax)
         if (finite(next?.probe?.y)) probe.y = plane ? clamp(next.probe.y, spec.yMin, spec.yMax) : next.probe.y
         if (primary && finite(next?.probe?.t)) probe.t = clamp(next.probe.t, primary.min, primary.max)
         if (surfaceUI && next?.view) surfaceUI.set(next.view)
@@ -6498,6 +7089,7 @@ const ModelClient = (() => {
       destroy() {
         destroyed = true
         stop()
+        if (resizeFrame !== null) cancelAnimationFrame(resizeFrame)
         observer.disconnect()
         theme.disconnect()
         root.remove()
@@ -6505,7 +7097,16 @@ const ModelClient = (() => {
     }
   }
 
-  globalThis.Scene = Object.freeze({ evaluate, validate, inspect, mount, solveODE, roundDecimal })
+  globalThis.Scene = Object.freeze({
+    evaluate,
+    validate,
+    inspect,
+    mount,
+    solveODE,
+    roundDecimal,
+    geometryBounds,
+    pointSymbol,
+  })
 })()
 
 ;
@@ -7154,6 +7755,43 @@ const ModelClient = (() => {
     })
     return expr
   }
+  // A single sine/cosine and an explicit sample interval in seconds are
+  // enough to calculate a second, independent readout on the same slider.
+  // Do not infer a frequency from the title, a named course, or a snapshot.
+  function addSampleReadout(scene, notes) {
+    const stems = scene.curves.filter((c) => c.spacing && c.style === 'stem')
+    if (
+      stems.length !== 1 ||
+      scene.metrics.length >= 16 ||
+      !/(?:\bs\b|秒|second)/i.test(scene.xLabel) ||
+      /毫秒|微秒|纳秒|\b(?:ms|us|ns)\b/i.test(scene.xLabel)
+    )
+      return
+    const sampled = stems[0]
+    const rate = sampled.spacing.replace(/\s/g, '').match(/^1\/([a-zA-Z]\w*|\d+(?:\.\d+)?)$/)?.[1]
+    const wave = sampled.expr
+      .replace(/\s/g, '')
+      .match(/^-?(?:sin|cos)\(2\*pi\*([a-zA-Z]\w*|\d+(?:\.\d+)?)\*x\)$/)
+    if (!rate || !wave || !/(?:采样|样点|sampl)/i.test(sampled.label + ' ' + scene.title)) return
+    const freq = wave[1]
+    const valid = (t, positive) =>
+      Number.isFinite(+t)
+        ? positive
+          ? +t > 0
+          : +t >= 0
+        : scene.params.some(
+            (p) => p.key === t && (positive ? p.min > 0 : p.min >= 0) && (!p.unit || /^Hz$/i.test(p.unit)),
+          )
+    if (!valid(freq, false) || !valid(rate, true) || freq === rate) return
+    const label = '折叠后频率 |f − k·fs|'
+    const expr = 'abs(' + freq + '-round(' + freq + '/' + rate + ')*' + rate + ')'
+    const existing = scene.metrics.find((m) => m.label === label)
+    if (existing) Object.assign(existing, { expr, unit: 'Hz' })
+    else scene.metrics.push({ label, expr, unit: 'Hz' })
+    notes.add(
+      '按采样间隔计算折叠后频率。k 是最接近 f/fs 的整数，结果在 0 到 fs/2 之间。只看频率大小无法判断相位。',
+    )
+  }
   function prepare(block, sources = []) {
     const scene = structuredClone(block.scene),
       notes = new Set()
@@ -7216,8 +7854,29 @@ const ModelClient = (() => {
         notes.add('横轴覆盖所选数据的实际范围。')
       }
     }
-    for (const c of scene.curves) c.expr = normalize(c.expr, scene, notes, true)
+    for (const c of scene.curves) {
+      c.expr = normalize(c.expr, scene, notes, true)
+      if (c.spacing != null) c.spacing = normalize(c.spacing, scene, notes)
+      if (c.spacing == null && ['stem', 'bars'].includes(c.style)) {
+        // Restore the explicit sample rate in older notebook expressions such
+        // as g(round(x*Fs)/Fs) only when the two rate symbols match exactly.
+        const compact = c.expr.replace(/\s/g, '')
+        const sample = compact.match(/\bround\((?:x\*([a-zA-Z]\w*)|([a-zA-Z]\w*)\*x)\)\/([a-zA-Z]\w*)\b/)
+        const rate = sample?.[1] || sample?.[2]
+        if (
+          rate &&
+          sample[3] === rate &&
+          scene.params.some((p) => p.key === rate && p.min > 0) &&
+          /时间|秒|\bs\b|time/i.test(scene.xLabel || '') &&
+          /采样|样点|samples?/i.test(c.label + ' ' + scene.title)
+        ) {
+          c.spacing = '1/' + rate
+          notes.add('按取整表达式中的采样率 ' + rate + ' 确定离散点的时间间隔。')
+        }
+      }
+    }
     for (const m of scene.metrics) m.expr = normalize(m.expr, scene, notes)
+    addSampleReadout(scene, notes)
     for (const shape of scene.shapes)
       for (const field of ['x', 'y', 'x2', 'y2', 'r'])
         if (shape[field] != null) shape[field] = normalize(shape[field], scene, notes)
@@ -7246,6 +7905,11 @@ const ModelClient = (() => {
           notes.add('指标“' + (m.label || m.expr) + '”未绘制。' + err.message)
         }
       }
+    }
+    const bounds = Scene.geometryBounds(scene)
+    if (bounds) {
+      Object.assign(scene, bounds)
+      notes.add('已按图形和滑杆范围等比例调整初始视野。仍可手动缩放。')
     }
     return { scene, notes: [...notes] }
   }
@@ -7553,8 +8217,55 @@ const NumericReview = (() => {
     }
     return issues
   }
-  return Object.freeze({ arithmetic, readings, warnings, solution, accuracy, significant })
+  // The generated exercise has two independent channels: a grading expression
+  // and a written derivation. Do not silently mark one against the other if
+  // they disagree. This checks arithmetic only, never a proof or a premise.
+  function consistent(b, target) {
+    if (!target || !b.solution?.trim() || solution(b, target).length) return false
+    const clean = (s) =>
+      s
+        .replace(/\\(?:mathrm|text)\s*\{([^{}]{1,48})\}/g, '$1')
+        .replace(/\\boxed\s*\{([^{}]{1,48})\}/g, '$1')
+        .replace(/\\(?:times|cdot)\b/g, '*')
+        .replace(/\\approx\b/g, '≈')
+        .replace(/\\[;,!]/g, '')
+        .replace(/[\s$]/g, '')
+        .replaceAll('−', '-')
+        .replaceAll('×', '*')
+        .replaceAll('÷', '/')
+        .replaceAll('π', 'pi')
+    const text = clean(b.solution).replace(/[。；;！]+$/, '')
+    const marked = text.match(/核算式[=：:]([^。；;]+)$/)
+    if (marked) {
+      try {
+        const actual = Scene.evaluate(marked[1])
+        if (
+          !Number.isFinite(actual) ||
+          Math.abs(actual - target.number) >
+            Number.EPSILON * 16 * Math.max(Math.abs(actual), Math.abs(target.number))
+        )
+          return false
+      } catch {
+        return false
+      }
+    }
+    const prose = text.replace(/核算式[=：:][^。；;]+$/, '').replace(/[。；;！]+$/, '')
+    const literal = prose.match(
+      /(?:答案(?:为|是|约为)?|结果(?:为|是|约为)?|得到|约为|=|≈)[：:]?([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)([a-zA-Z°℃Ω%μ]+(?:\/[a-zA-Z]+)?)?$/,
+    )
+    if (literal) {
+      const unit = clean(b.unit || '').normalize('NFKC')
+      if (literal[2] && /^[a-zA-Z°Ω%μ/]+$/.test(unit) && literal[2].normalize('NFKC') !== unit) return false
+      return ChartCheck.matches(target, Number(literal[1]))
+    }
+    if (marked) return true
+    const expr = clean(b.expr)
+    const i = text.indexOf(expr)
+    return i >= 0 && !/[\w.]/.test(text[i - 1] || '') && !/[\w.]/.test(text[i + expr.length] || '')
+  }
+  return Object.freeze({ arithmetic, readings, warnings, solution, consistent, accuracy, significant })
 })()
+globalThis.NumericReview = NumericReview
 
 ;
 /* progress.js */
@@ -8291,9 +9002,28 @@ const Classroom = (() => {
     table: '数据表',
     code: '代码',
   }
-  function stepHTML(b, state) {
+  function blockLabel(b) {
+    for (const raw of [b.title, b.skill, b.scene?.title]) {
+      if (typeof raw !== 'string') continue
+      const label = raw
+        .split('\n')[0]
+        .replace(/\$\$[^$]*\$\$|\$[^$]*\$|\\\([^]*?\\\)|\\\[[^]*?\\\]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/^[ ·，。；：、:]+|[ ·，。；：、:]+$/g, '')
+      if (label.length < 2 || /[$\\{}]/.test(label)) continue
+      return label.length > 32 ? label.slice(0, 31) + '…' : label
+    }
+    if (b.kind === 'check') return b.expr ? '数值练习' : '开放练习'
+    return titles[b.kind] || '研习内容'
+  }
+  function stepCount(b, state, run) {
+    const length = b.steps?.length || 1
+    const initial = run?.wholeLesson ? length : 1
+    return Math.max(1, Math.min(length, Number(state.step) || initial))
+  }
+  function stepHTML(b, state, run) {
     const steps = b.steps || [],
-      n = Math.max(1, Math.min(steps.length, Number(state.step) || 1))
+      n = stepCount(b, state, run)
     return `<div class="steps">${steps
       .slice(0, n)
       .map((s, j) => `<div><b>${j + 1}</b><span>${rich(s)}</span></div>`)
@@ -8310,12 +9040,23 @@ const Classroom = (() => {
       '</details></div>'
     )
   }
-  function quizHTML(b, state) {
+  function quizHTML(b, state, standalone = false) {
+    const status = (a) => (standalone && a.ok === null && !a.self ? '已记录思路' : Learning.status(a))
     const target = ChartCheck.checkAnswer(b),
       last = state.attempts?.at(-1)
     const open = !state.repeat && last?.answer === state.draft
     const passed = open && last?.ok === true
     const showKey = state.reveal || passed
+    const explanation = target
+      ? b.solution?.replace(/(?:^|\n)\s*核算式\s*[=：:][^\n]*$/, '').trim()
+      : b.solution
+    const openGuide = standalone
+      ? explanation
+        ? '先写出思路，再对照讲义中的要点自评。'
+        : '先写下自己的思路。这道题没有可核实的标准答案。'
+      : explanation
+        ? '这道题需要解释思路。提交后可以对照要点，也可以请模型评阅。'
+        : '这道题没有可核实的标准答案，可以记录思路或请模型复核。'
     const rounded = target?.rounded ? '，按题意为 ' + target.rounded.text : ''
     const rule = target?.rounded
       ? '可写完整算式，或按题意四舍五入。'
@@ -8323,39 +9064,43 @@ const Classroom = (() => {
         ? '数值或算式，允许误差 ±' + fmt(target.tol) + '。'
         : '请填写准确的数值或算式。'
     return `<div class="quiz-section">${prose(b.task)}
-   ${target && state.repeat && Learning.supported(state) ? '<p class="sub">今天已经看过提示或订正反馈。本次按辅助练习记录，明天可再独立检验。</p>' : ''}
-   ${target ? `<p class="sub">${b.unit ? '单位 ' + esc(b.unit) + ' · ' : ''}${rule}</p>` : `<p class="sub">这道题需要解释思路。提交后可以对照要点，也可以请模型评阅。${b.expr ? '原计算式未通过本机校验，已关闭自动判分。' : ''}</p>`}
+   ${!standalone && target && state.repeat && Learning.supported(state) ? '<p class="sub">今天已经看过提示或订正反馈。本次按辅助练习记录，明天可再独立检验。</p>' : ''}
+   ${target ? `<p class="sub">${b.unit ? '单位 ' + esc(b.unit) + ' · ' : ''}${rule}</p>` : `<p class="sub">${openGuide}${b.expr ? '原计算式未通过本机校验，已关闭自动判分。' : ''}</p>`}
    <form class="active-test">
     <label>${target ? '我的答案' : '我的思路'}${target ? `<input name="response" maxlength="200" placeholder="如 2*pi 或 1/3" required autocomplete="off" value="${esc(state.draft || '')}" ${passed ? 'readonly' : ''}>` : `<textarea name="response" maxlength="3000" placeholder="写下你是怎么想的…" required>${esc(state.draft || '')}</textarea>`}</label>
     ${target ? `<label class="scratch">解题思路（选填）<textarea name="work" rows="2" maxlength="1500" placeholder="记录列式、单位或困惑">${esc(state.work || '')}</textarea></label>` : ''}
     <div class="actions">${passed ? controls('redo', '再做一次') : `<button class="btn primary">${target ? (open ? '重新检验' : '检验答案') : '记录作答'}</button>`}
      ${b.hint && !showKey ? controls('hint', state.hint ? '收起提示' : '给我提示') : ''}
-     ${last && !showKey && !state.repeat ? controls('solution', '对照解析', 'plain') : ''}
-     ${last && !state.repeat ? controls('critique', Learning.action(last), 'plain') : ''}</div>
+     ${last && (target || explanation) && !showKey && !state.repeat ? controls('solution', '对照解析', 'plain') : ''}
+     ${!standalone && last && !state.repeat ? controls('critique', Learning.action(last), 'plain') : ''}</div>
    </form>
    ${state.hint && !showKey ? `<div class="result">${rich(b.hint)}</div>` : ''}
    <div role="status" class="test-status">${open && last ? `<div class="result ${last.ok === false ? 'retry' : ''}"><strong>${passed ? '计算正确' : last.ok === false ? '还差一步' : '已记录思路'}</strong>　${rich(last.feedback)}</div>` : ''}</div>
-   ${showKey ? `<section class="solution">${target ? `<p><strong>本机重算</strong>　<code>${esc(b.expr)}</code> = ${fmt(target.number)}${rounded} ${esc(b.unit)}</p>` : ''}${b.solution ? '<small class="sub">模型解析 · 请核对列式和物理条件</small>' + reviewed(b.solution, NumericReview.solution(b, target)) : ''}</section>` : ''}
-   ${last && last.ok === null && open && showKey ? `<div class="open-rating"><p>对照要点后，你能独立解释吗？</p><div class="actions">${controls('self-again', '还需要练习', last.self === 'again' ? 'selected' : '')}${controls('self-clear', '能独立解释', last.self === 'clear' ? 'selected' : '')}</div><small>这是自评，不计入数值题正确率。</small></div>` : ''}
-   ${last && open ? `<p class="sub">${esc(Learning.status(last))} · ${state.next <= localDay() ? '今天复习' : '下次复习 ' + esc(state.next)}</p>` : ''}
+   ${showKey ? `<section class="solution">${target ? `<p><strong>本机重算</strong>　<code>${esc(b.expr)}</code> = ${fmt(target.number)}${rounded} ${esc(b.unit)}</p>` : ''}${explanation ? '<small class="sub">模型解析 · 请核对列式和物理条件</small>' + reviewed(explanation, NumericReview.solution({ ...b, solution: explanation }, target)) : ''}</section>` : ''}
+   ${last && last.ok === null && open ? `<div class="open-rating"><p>${showKey ? '对照要点后，你能独立解释吗？' : '你能独立解释这道题吗？'}</p><div class="actions">${controls('self-again', '还需要练习', last.self === 'again' ? 'selected' : '')}${controls('self-clear', '能独立解释', last.self === 'clear' ? 'selected' : '')}</div><small>这是自评，不计入数值题正确率。</small></div>` : ''}
+   ${!standalone && last && open ? `<p class="sub">${esc(status(last))} · ${state.next <= localDay() ? '今天复习' : '下次复习 ' + esc(state.next)}</p>` : ''}
    ${
      last && !state.repeat
        ? `<details><summary>历次作答 · ${state.attempts.length}</summary>${[...state.attempts]
            .reverse()
            .map(
              (a) =>
-               `<div class="line"><b>${esc(Learning.status(a))}</b>　${esc(a.answer)}<p class="sub">${esc(stamp(a.at))} ${a.help ? '· 此前有提示或反馈' : ''}</p>${prose(a.work)}</div>`,
+               `<div class="line"><b>${esc(status(a))}</b>　${esc(a.answer)}<p class="sub">${esc(stamp(a.at))} ${a.help ? '· 此前有提示或反馈' : ''}</p>${prose(a.work)}</div>`,
            )
            .join('')}</details>`
        : ''
    }</div>`
   }
-  function grade(b, state) {
+  function grade(b, state, standalone = false) {
     const answer = String(state.draft || '').trim()
     if (!answer) throw Error('请先写下你的思路。')
     const target = ChartCheck.checkAnswer(b)
     let ok = null,
-      feedback = '可对照参考要点，或把这次思路作为下一轮评阅的依据。'
+      feedback = standalone
+        ? b.solution
+          ? '点击「对照解析」，检查列式和理由，完成自评。'
+          : '可在下方自评。关闭讲义后不保存作答。'
+        : '可对照参考要点，或把这次思路作为下一轮评阅的依据。'
     if (target) {
       const normalized = answer
         .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+/g, (e) => '^(' + e.normalize('NFKC') + ')')
@@ -8405,33 +9150,80 @@ const Classroom = (() => {
     state.help = ok === false || a.help
     return a
   }
+  function hasSymbols(b) {
+    return (
+      b.kind === 'table' &&
+      /符号|记号/.test(b.headers[0]) &&
+      b.headers.some((v) => /含义|意义|解释|释义/.test(v)) &&
+      b.rows.length > 0 &&
+      b.rows.every((r) => r[0] && r.length === b.headers.length)
+    )
+  }
+  function tableHTML(b) {
+    if (hasSymbols(b))
+      return `<dl class="symbol-guide">${b.rows
+        .map(
+          ([symbol, ...values]) =>
+            `<div><dt>${rich(symbol)}</dt><dd>${values
+              .map((v, j) => (v ? `<div><span>${rich(b.headers[j + 1])}</span>${rich(v)}</div>` : ''))
+              .join('')}</dd></div>`,
+        )
+        .join('')}</dl>`
+    return `<div class="sheet-view"><table><thead><tr>${b.headers.map((t) => '<th scope="col">' + rich(t) + '</th>').join('')}</tr></thead><tbody>${b.rows.map((r) => '<tr>' + r.map((v) => '<td>' + rich(v) + '</td>').join('') + '</tr>').join('')}</tbody></table></div>`
+  }
   function renderBlock(b, i, run, preview = false) {
     const state = st(run, i)
-    const anchor = `<span class="block-kind">${String(i + 1).padStart(2, '0')} · ${esc(titles[b.kind])}</span>`
-    const html = `<div class="block-tag">${anchor}${b.refs.map((id) => `<button type="button" class="ref" data-ref="${esc(id)}" title="查看资料原文">${esc(id)}</button>`).join('')}</div>${b.title ? `<h2>${rich(b.title)}</h2>` : ''}${reviewed(b.text, NumericReview.warnings(b.text, run))}
+    const anchor = `<span class="block-kind">${String(i + 1).padStart(2, '0')} · ${esc(hasSymbols(b) ? '符号说明' : titles[b.kind])}</span>`
+    const html = `<div class="block-tag">${anchor}${b.refs.map((id) => `<button type="button" class="ref" data-ref="${esc(id)}" title="${run.standalone ? '查看来源名称' : '查看资料原文'}">${esc(id)}</button>`).join('')}</div>${b.title ? `<h2>${rich(b.title)}</h2>` : ''}${reviewed(b.text, NumericReview.warnings(b.text, run))}
   ${b.formula ? `<div class="formula">${math(b.formula, true)}</div>` : ''}`
     const body =
       b.kind === 'plot'
         ? `<div class="interactive"></div>${b.observe ? reviewed(b.observe, NumericReview.warnings(b.observe, run), '<div class="observe">' + rich(b.observe) + '</div>') : ''}`
         : b.kind === 'derive'
-          ? `<div class="deduction">${stepHTML(b, state)}</div>`
+          ? `<div class="deduction">${stepHTML(b, state, run)}</div>`
           : b.kind === 'flow'
             ? '<div class="interactive"></div>'
             : b.kind === 'check'
               ? preview
                 ? prose(b.task)
-                : quizHTML(b, state)
+                : quizHTML(b, state, run.standalone)
               : b.kind === 'table'
-                ? `<div class="sheet-view"><table><thead><tr>${b.headers.map((t) => '<th>' + rich(t) + '</th>').join('')}</tr></thead><tbody>${b.rows.map((r) => '<tr>' + r.map((v) => '<td>' + rich(v) + '</td>').join('') + '</tr>').join('')}</tbody></table></div>`
+                ? tableHTML(b)
                 : b.kind === 'code'
                   ? `<pre><code>${highlight(b.code)}</code></pre>`
                   : ''
     return `<article class="card lesson-block block-${b.kind}" data-b="${i}" id="${preview ? 'preview' : 'unit'}-${i}">${html}${body}
-   ${preview ? '' : `<div class="actions unit-tools">${controls('explain', '追问这一步', 'plain')}${b.kind === 'plot' ? controls('edit', '修改表达式', 'plain') + controls('snap', '记录此刻', 'plain') : ''}${controls('mark', state.marked ? '已收藏' : '收藏', 'plain')}</div><div class="snapshots"></div>`}</article>`
+   ${preview || run.standalone ? '' : `<div class="actions unit-tools">${controls('explain', '追问这一步', 'plain')}${b.kind === 'plot' ? controls('edit', '修改表达式', 'plain') + controls('snap', '记录此刻', 'plain') : ''}${controls('mark', state.marked ? '已收藏' : '收藏', 'plain')}</div><div class="snapshots"></div>`}</article>`
   }
-  function render(run) {
+  function shortcuts(run, sheetCount) {
+    const blocks = run.lesson.blocks
+    if (!sheetCount && ((!run.wholeLesson && !run.standalone) || blocks.length < 3)) return ''
+    const find = (kinds) => blocks.findIndex((b) => kinds.includes(b.kind))
+    const links = [
+      [blocks.findIndex(hasSymbols), '查符号'],
+      [find(['plot', 'flow']), '动手试试'],
+      [find(['check']), '做练习'],
+    ]
+      .filter(([i]) => i >= 0)
+      .sort((a, b) => a[0] - b[0])
+    const sheet =
+      sheetCount && !run.standalone
+        ? `<button type="button" class="btn plain" data-room="sheet">本章公式 · ${sheetCount}</button>`
+        : ''
+    return links.length || sheet
+      ? `<div class="lesson-shortcuts actions">${links
+          .map(([i, name]) =>
+            run.standalone
+              ? `<a class="btn plain" href="#unit-${i}">${name}</a>`
+              : `<button type="button" class="btn plain" data-room="jump/${i}">${name}</button>`,
+          )
+          .join('')}${sheet}</div>`
+      : ''
+  }
+  function render(run, navigate = false, sheetCount = 0) {
     const l = run.lesson
     return `<section class="run-intro"><h1>${rich(l.title)}</h1>${prose(l.summary)}
+    ${navigate ? shortcuts(run, sheetCount) : ''}
     ${l.warnings?.map((w) => `<p class="sub">${esc(w)}</p>`).join('') || ''}</section>
     <div class="stack lessons">${l.blocks.map((b, i) => renderBlock(b, i, run)).join('')}</div>`
   }
@@ -8487,7 +9279,7 @@ const Classroom = (() => {
     const state = st(run, i)
     const updateQuiz = () => {
       const quiz = $('.quiz-section', el)
-      if (quiz) quiz.outerHTML = quizHTML(b, state)
+      if (quiz) quiz.outerHTML = quizHTML(b, state, run.standalone)
     }
     function snapshots() {
       const sub = $('.snapshots', el)
@@ -8570,7 +9362,7 @@ const Classroom = (() => {
     } catch (e) {
       const target = $('.interactive', el)
       if (target)
-        target.innerHTML = `<div class="result retry">这幅图没有通过本机校验。${esc(e.message)}${preview ? '' : controls('fix', '请模型修正', 'plain')}</div>`
+        target.innerHTML = `<div class="result retry">这幅图没有通过本机校验。${esc(e.message)}${preview || run.standalone ? '' : controls('fix', '请模型修正', 'plain')}</div>`
       if (!preview) state.issue = e.message
     }
     el.oninput = (e) => {
@@ -8587,7 +9379,7 @@ const Classroom = (() => {
       e.stopPropagation()
       state.draft = e.target.elements.response.value.trim()
       try {
-        grade(b, state)
+        grade(b, state, run.standalone)
         updateQuiz()
         saveState('attempt')
         $('.test-status', el).scrollIntoView({ block: 'nearest' })
@@ -8602,13 +9394,14 @@ const Classroom = (() => {
       if (!by) return
       const a = by.dataset.reader
       if (['prev', 'next', 'all', 'first'].includes(a)) {
+        const n = stepCount(b, state, run)
         state.step = {
-          next: (state.step || 1) + 1,
-          prev: (state.step || 1) - 1,
+          next: Math.min(n + 1, b.steps.length),
+          prev: Math.max(n - 1, 1),
           first: 1,
           all: b.steps.length,
         }[a]
-        $('.deduction', el).innerHTML = stepHTML(b, state)
+        $('.deduction', el).innerHTML = stepHTML(b, state, run)
       } else if (a === 'edit') return editor(b, state, run, saveState)
       else if (a === 'mark') {
         state.marked = !state.marked
@@ -8690,7 +9483,7 @@ const Classroom = (() => {
       el.onclick = el.onsubmit = el.oninput = null
     }
   }
-  return Object.freeze({ rich, prose, render, renderBlock, mount, grade })
+  return Object.freeze({ rich, prose, render, renderBlock, mount, grade, blockLabel })
 })()
 
 ;
@@ -9135,6 +9928,17 @@ const Classroom = (() => {
   'use strict'
   const hidePictures =
     /(?:不(?:要|用|必|需|需要|允许|可以|想|希望|愿意|想要|方便|打算)?|别|禁止|取消)(?:发送|上传|附加|附上|附带|发|传|附|带|包含|加入|选用|用|使用)(?:任何|所有|全部)?(?:原图|图像|照片|扫描图|图片|插图|附图|图页|图\b)|(?:仅|只)(?:使用|选用|用|发|发送|看|读|读取)(?:纯)?(?:文字|文本)(?:层|内容)?|text\s*only|no\s+images?\b/i
+  const imageOnlyControl =
+    /(?:原图|图片|图像|照片|相片|插图|附图|截图|扫描件|扫描图|扫描页)(?:一律|都|全部|均)?(?:请勿|禁止|严禁|不(?:要|许|能|可|可以|必|用|允许)?|别|勿)(?:再|往云端|向模型|给模型)?(?:上传|发送|传|发|附|提供|分享|外传)|(?:只|仅)(?:可以|能|可|允许)?(?:传|发|上传|发送|提交|提供|使用|读取|看|读|允许发送|解析)(?:提取的|纯)?(?:文本|文字)|(?:请勿|严禁|禁止|不要|不许|不允许|不需要|关闭|取消|别|不)(?:再|向云端|给模型)?(?:发送|上传|发|传|附上|附加|附|使用|提供|带上)?(?:任何|全部|所有)?(?:原图|图像|照片|扫描图|照片|插图|图片|附图|截图|相片|扫描件|扫描页|原图片)/
+  function picturesAllowed(value) {
+    const source = String(value || '')
+    const compact = source.replace(/\s+/g, '')
+    return (
+      !hidePictures.test(compact) &&
+      !imageOnlyControl.test(compact) &&
+      !/(?:text\s+only|no\s+images?)\b/i.test(source)
+    )
+  }
   const section =
     /(?:第\s*(?:[0-9零〇一二两三四五六七八九十百千]{1,7})|[pP]\.?\s*\d|(?:[零一二两三四五六七八九十百千〇\d]+)(?:页|张幻灯片)|尾页|末页|首页|最后一页|前.{1,5}页|pages?\s*\d)/i
   const omission =
@@ -9156,9 +9960,9 @@ const Classroom = (() => {
       .normalize('NFKC')
       .replace(/[ \t　]+/g, ' ')
       .trim()
-    const compact = text.replace(/ /g, '').replace(hidePictures, '')
+    const compact = text.replace(/ /g, '').replace(hidePictures, '').replace(imageOnlyControl, '')
     const at = compact.search(section)
-    const omit = omission.exec(compact) || omission.exec(text)
+    const omit = omission.exec(compact) || (picturesAllowed(text) && omission.exec(text))
     const confidential =
       /(?:有|包含|是|涉及|属于|放着|写了|带有|含有|含|保护|泄露)(?:我|我们|本人的?|我的|学生的?)?(?:个人|私密|敏感|真实|私人)?(?:隐私|学号|姓名|电话号码|住址|证件|联系方式|身份证|密钥|口令|密码)|(?:个人隐私|个人信息|隐私页|保密页|敏感信息|请保密|严禁外传|不对外|隐私内容|隐私数据)/.test(
         compact,
@@ -9225,11 +10029,11 @@ const Classroom = (() => {
     } = selected.length ? ordered(selected, raw) : { query: raw, docs: selected, tagged: false }
     selected = docs
     if (tagged) warnings.push('按本次所选文件的显示顺序定位资料，请核对文件名及页码。')
-    const clean = source.replace(/[ \t　]+/g, '')
-    const imagesAllowed = !hidePictures.test(clean) && !/(?:text\s+only|no\s+images?)\b/i.test(source)
+    const imagesAllowed = picturesAllowed(source)
     let query = source,
       permitted = selected
-    if (!selected.length) return { refs: new Set(), files: [], missing: [], query, warnings, imagesAllowed }
+    if (!selected.length)
+      return { refs: new Set(), files: [], missing: [], query, warnings, imagesAllowed, hasExclusions: false }
     const clauses = phrases(source)
     const excluded = new Map(),
       include = []
@@ -9286,9 +10090,9 @@ const Classroom = (() => {
     } else if (!bound.refs.size) bound.files = permitted
     if (bound.files.length < permitted.length)
       warnings.push('已按本次问题限定资料，其他文件的原文及附图不发送。')
-    return { ...bound, query, warnings, imagesAllowed }
+    return { ...bound, query, warnings, imagesAllowed, hasExclusions: excluded.size > 0 }
   }
-  const api = Object.freeze({ resolve })
+  const api = Object.freeze({ resolve, picturesAllowed })
   if (typeof module !== 'undefined' && module.exports) module.exports = api
   root.SourceScope = api
 })(globalThis)
@@ -9302,6 +10106,13 @@ const Sources = (() => {
   const cachedLimit = 6000000
   const calendarSpace = (space) =>
     typeof data !== 'undefined' && !!space && space === data.planner?.profile?.calendar
+  const catalogSpace = (space) =>
+    typeof data !== 'undefined' && !!space && space === data.planner?.profile?.materials
+  const lessonSpace = (space) => space?.mode === 'study' || (!!space?.course && space.mode !== 'experiment')
+  const fileLimit = (space) => (catalogSpace(space) || space?.course ? 50 : calendarSpace(space) ? 24 : 10)
+  const photoLimit = (space) =>
+    catalogSpace(space) || lessonSpace(space) ? 9999 : calendarSpace(space) ? 24 : 8
+  const fileLimitMessage = (space) => '一次最多选择 ' + fileLimit(space) + ' 份资料。'
   const isCalendar = (d) => d?.meta?.kind === 'calendar' || /\.ics$/i.test(d?.file || '')
   const byId = (id) => data.docs.find((d) => d.id === id)
   const cleanName = (s) => s.replace(/[\x00-\x1f]/g, '').slice(0, 180)
@@ -9384,7 +10195,7 @@ const Sources = (() => {
     const problems = []
     for (const f of files) {
       try {
-        if (space.selection.length >= 10) throw Error('单次最多选择十份资料。')
+        if (space.selection.length >= fileLimit(space)) throw Error(fileLimitMessage(space))
         report('本机解析中 · ' + f.name)
         if (
           (/\.ics$/i.test(f.name) || /^text\/calendar\b/i.test(f.type)) &&
@@ -9413,6 +10224,18 @@ const Sources = (() => {
             count: src.pages.length,
             kind: src.kind,
             scan: src.kind === 'pdf' && src.pages.every((p) => p.image && !p.text.trim()),
+            ...(src.kind === 'pdf'
+              ? {
+                  scanPages: compactRange(
+                    src.pages.filter((p) => p.image && !p.text.trim()).map((p) => p.number),
+                  ),
+                }
+              : {}),
+            ...(src.pages.some((p) => p.figures?.length)
+              ? {
+                  figurePages: compactRange(src.pages.filter((p) => p.figures?.length).map((p) => p.number)),
+                }
+              : {}),
             chars: src.pages.reduce((a, p) => a + p.text.length, 0),
             warnings: src.warnings,
           },
@@ -9429,16 +10252,26 @@ const Sources = (() => {
   }
   function add(space, doc) {
     if (space.selection.some((v) => v.id === doc.id)) return
-    if (space.selection.length >= 10) throw Error('单次最多选择十份资料。')
+    if (space.selection.length >= fileLimit(space)) throw Error(fileLimitMessage(space))
     const count = doc.meta?.count,
-      autoScan = doc.meta?.scan === true && count > 0 && count <= 8
+      autoScan =
+        count > 0 &&
+        ((doc.meta?.kind === 'pdf' && (catalogSpace(space) || calendarSpace(space))) ||
+          (doc.meta?.scan === true && (count <= 8 || lessonSpace(space))))
     space.selection.push({
       id: doc.id,
       ...(calendarSpace(space) && !isCalendar(doc) && typeof localDay === 'function'
         ? { pickedOn: localDay() }
         : {}),
       range: '',
-      pictures: doc.meta?.kind === 'image' || (autoScan && count === 1) ? '1' : autoScan ? '1-' + count : '',
+      pictures:
+        doc.meta?.kind === 'image' || (autoScan && count === 1)
+          ? '1'
+          : autoScan
+            ? '1-' + count
+            : catalogSpace(space) || calendarSpace(space) || lessonSpace(space)
+              ? doc.meta?.figurePages || doc.meta?.scanPages || ''
+              : '',
     })
   }
   function itemList(space) {
@@ -9450,7 +10283,7 @@ const Sources = (() => {
    <button type="button" class="src-pick" data-sources="preview">
     <span class="doc-stamp">${esc((d?.meta?.kind || d?.file?.split('.').at(-1) || '笔记').toUpperCase().slice(0, 5))}</span>
     <span><b>${esc(clip(d?.title || '原资料不可用', 40))}</b>
-    <small>${count ? count + ' 页 / 段 · ' : ''}${range ? '选取 ' + esc(range) : '查看原文'}${pictures ? ' · 附图 ' + esc(pictures) : d?.meta?.scan ? ' · 请选择图片页' : ''}</small></span></button>
+    <small>${count ? count + ' 页 / 段 · ' : ''}${range ? '选取 ' + esc(range) : '查看原文'}${pictures ? ' · 附图 ' + esc(clip(pictures, 48)) : d?.meta?.scan ? ' · 未附扫描图' : ''}</small></span></button>
     <button class="btn plain" type="button" data-sources="remove" title="本次不使用这份资料，知识库仍保留" aria-label="移除 ${esc(d?.title)}">×</button></div>`
       })
       .join('')
@@ -9470,17 +10303,53 @@ const Sources = (() => {
   function showText(text, label) {
     const box = document.createElement('pre')
     box.className = 'source-text'
-    box.textContent = text || '当前页没有可提取的文字。可以附上原图。'
+    box.textContent = text || '此页可用原图识别。'
     box.setAttribute('aria-label', label)
     return box
   }
-  async function picture(id, page) {
+  async function picture(id, page, figure = 1) {
     const d = byId(id),
       blob = await fileOp('get', id)
     if (!d?.file || !blob) throw Error('找不到图片原件。')
-    return Materials.pageImage(new File([blob], d.file, { type: blob.type }), page)
+    return Materials.pageImage(new File([blob], d.file, { type: blob.type }), page, figure)
   }
-  function searchPages(m, s) {
+  async function images(sources, signal) {
+    const pictures = sources.filter((s) => s.image)
+    if (pictures.length > 24) throw Error('请把附图分成更小的批次。')
+    const result = []
+    for (let i = 0; i < pictures.length;) {
+      signal?.throwIfAborted()
+      const id = pictures[i].sourceId,
+        doc = byId(id)
+      const blob = await fileOp('get', id)
+      if (!doc?.file || !blob) throw Error('课程原图已不在本机，请从知识库重新选入。')
+      const pages = [],
+        indices = []
+      while (i < pictures.length && pictures[i].sourceId === id) {
+        indices.push(pictures[i].figure || 1)
+        pages.push(pictures[i++].page)
+      }
+      const file = new File([blob], doc.file, { type: blob.type })
+      const pixels = await Materials.pageImages(file, pages, signal, indices)
+      for (const url of pixels) {
+        const band = pictures[result.length].band
+        result.push(band ? await Materials.imageBand(url, band, signal) : url)
+      }
+    }
+    signal?.throwIfAborted()
+    return result
+  }
+  function compactRange(pages) {
+    const numbers = [...pages].sort((a, b) => a - b),
+      result = []
+    for (let i = 0; i < numbers.length; i++) {
+      const first = numbers[i]
+      while (numbers[i + 1] === numbers[i] + 1) i++
+      result.push(first === numbers[i] ? String(first) : first + '-' + numbers[i])
+    }
+    return result.join(',')
+  }
+  function searchPages(m, s, space) {
     const dialog = $('#dialog'),
       root = $('#source-preview'),
       picker = $('#page-select'),
@@ -9490,6 +10359,7 @@ const Sources = (() => {
       prev = $('#source-prev'),
       next = $('#source-next')
     const pictureToggle = $('#show-image'),
+      figures = $('#page-figure'),
       error = $('#page-error'),
       addPicture = $('#send-page'),
       inputPages = $('[name=pictures]', root)
@@ -9514,12 +10384,12 @@ const Sources = (() => {
         const pages = range(inputPages.value, m.pages.length) || new Set(),
           n = +picker.value
         if (pages.has(n)) pages.delete(n)
-        else if (pages.size < 8) pages.add(n)
+        else if (pages.size < photoLimit(space)) pages.add(n)
         else {
-          error.textContent = '这一轮所有资料合计最多八张图。'
+          error.textContent = '本轮最多可附 ' + photoLimit(space) + ' 张图。'
           return
         }
-        inputPages.value = [...pages].sort((a, b) => a - b).join(',')
+        inputPages.value = compactRange(pages)
         pictureState()
       }
     }
@@ -9565,6 +10435,14 @@ const Sources = (() => {
       let offset = 0,
         target = null
       if (pictureToggle) {
+        pictureToggle.hidden = !p.image
+        if (addPicture) addPicture.hidden = !p.image
+        if (figures) {
+          figures.hidden = !(p.figures?.length > 1)
+          figures.innerHTML = (p.figures || [])
+            .map((_, i) => `<option value="${i + 1}">嵌图 ${i + 1} / ${p.figures.length}</option>`)
+            .join('')
+        }
         pictureToggle.disabled = false
         pictureToggle.textContent = '查看本页原图'
         pictureState()
@@ -9652,16 +10530,22 @@ const Sources = (() => {
     prev.onclick = () => move(-1)
     next.onclick = () => move(1)
     root.addEventListener('keydown', keys)
+    if (figures)
+      figures.onchange = () => {
+        if ($('img', original)) original.replaceChildren()
+        pictureToggle.click()
+      }
     if (pictureToggle)
       pictureToggle.onclick = async () => {
         if ($('img', original)) return show()
         const page = +picker.value,
           stamp = ++version
         pictureToggle.disabled = true
+        if (figures) figures.disabled = true
         pictureToggle.textContent = '本机渲染中…'
         error.textContent = ''
         try {
-          const url = await picture(s.id, page)
+          const url = await picture(s.id, page, +figures?.value || 1)
           if (!root.isConnected || version !== stamp) return
           const img = new Image()
           img.alt = '本机渲染 · 第 ' + page + ' 页'
@@ -9676,6 +10560,7 @@ const Sources = (() => {
           }
         } finally {
           if (version === stamp) pictureToggle.disabled = false
+          if (figures) figures.disabled = false
         }
       }
     dialog.addEventListener(
@@ -9697,16 +10582,19 @@ const Sources = (() => {
       pictureToggle.click()
     }
   }
-  function saveRange(s, total) {
+  function saveRange(s, total, space) {
     return (o) => {
       try {
         const a = o.get('range').trim(),
           b = o.get('pictures')?.trim() || ''
-        range(a, total)
+        const allowed = range(a, total)
         const selected = range(b, total)
-        if (selected?.size > 8) throw Error('一次最多发送八张图片，请减少勾选页码。')
+        if (allowed && selected && (catalogSpace(space) || calendarSpace(space) || lessonSpace(space)))
+          for (const n of selected) if (!allowed.has(n)) selected.delete(n)
+        if (selected?.size > photoLimit(space))
+          throw Error('本轮最多可附 ' + photoLimit(space) + ' 张图，请减少勾选页码。')
         s.range = a
-        s.pictures = b
+        s.pictures = selected ? compactRange(selected) : ''
       } catch (err) {
         $('#page-error').textContent = err.message
         throw err
@@ -9756,7 +10644,7 @@ const Sources = (() => {
       `<section id="source-preview"><p class="sub">${m.kind === 'image' ? '原件保存在本机。这里显示供预览和附图使用的 JPEG 副本。' : '共 ' + m.pages.length + ' 页或片段。' + (readOnly ? '原件保存在本机。' : '有明确页码要求时，附图也会跟随本次问题的范围筛选。')}</p>
    ${m.warnings.length ? `<details class="parse-warning"><summary>解析提示 · ${m.warnings.length}</summary>${m.warnings.map((w) => `<p class="sub src-warning">${esc(w)}</p>`).join('')}</details>` : ''}
    <div class="source-ranges" ${readOnly || m.kind === 'image' ? 'hidden' : ''}>
-   <label>${m.kind === 'pdf' && m.pages.every((p) => !p.text.trim()) ? '扫描件页码范围' : '限定文字范围'}<input maxlength="2000" name="range" value="${esc(s.range)}" placeholder="如 1,3-5。默认检索全篇"></label>
+   <label>${calendarSpace(space) || catalogSpace(space) ? '仅允许使用这些页（留空用全篇）' : m.kind === 'pdf' && m.pages.every((p) => !p.text.trim()) ? '扫描件页码范围' : '限定文字范围'}<input maxlength="2000" name="range" value="${esc(s.range)}" placeholder="如 1,3-5"></label>
    ${hasPicture ? `<label>作为图片发给模型的页码<input maxlength="2000" name="pictures" placeholder="留空不发原图，如 2,4" value="${esc(s.pictures)}"></label>` : ''}
    </div>
    <div class="source-finder" ${m.kind === 'image' ? 'hidden' : ''}>
@@ -9766,11 +10654,11 @@ const Sources = (() => {
    </div>
    <small id="source-count" role="status"></small>
    <div class="source-pages"><label>原文预览<select id="page-select">${m.pages.map((p) => `<option value="${p.number}">${p.number} · ${esc(p.label)}</option>`).join('')}</select></label>
-   ${hasPicture ? '<button type="button" class="btn" id="show-image">查看本页原图</button>' : ''}${hasPicture && !readOnly ? '<button type="button" class="btn" id="send-page">附上本页原图</button>' : ''}</div>
+   ${hasPicture ? '<select hidden id="page-figure" aria-label="选择本页内嵌图"></select><button type="button" class="btn" id="show-image">查看本页原图</button>' : ''}${hasPicture && !readOnly ? '<button type="button" class="btn" id="send-page">附上本页原图</button>' : ''}</div>
    <div id="original"></div><p class="danger" id="page-error" role="alert"></p></section>`,
-      readOnly ? null : saveRange(s, m.pages.length),
+      readOnly ? null : saveRange(s, m.pages.length, space),
     )
-    searchPages(m, s)
+    searchPages(m, s, space)
   }
   function chooser(space) {
     modal(
@@ -9786,9 +10674,9 @@ const Sources = (() => {
       }</div><p class="danger" id="choose-error"></p>`,
       (o) => {
         const ids = o.getAll('selected')
-        if (ids.length > 10) {
-          $('#choose-error').textContent = '一次最多选择十份资料。'
-          throw Error('一次最多选择十份资料。')
+        if (ids.length > fileLimit(space)) {
+          $('#choose-error').textContent = fileLimitMessage(space)
+          throw Error(fileLimitMessage(space))
         }
         space.selection = space.selection.filter((x) => ids.includes(x.id))
         for (const id of ids) add(space, byId(id))
@@ -9832,9 +10720,11 @@ const Sources = (() => {
         update()
         status.textContent =
           issues.join('\n') ||
-          (space.selection.some((t) => byId(t.id)?.meta?.scan)
-            ? '检测到扫描件。八页以内已选为附图，长文件请点文件名选择图片页。发送前会展示附图。'
-            : '已在本机读取。点文件名可预览和选择页码。')
+          (space.selection.some((t) => t.pictures)
+            ? '原图已选入，点文件名可预览。'
+            : space.selection.some((t) => byId(t.id)?.meta?.scan)
+              ? '请点文件名选入需要识别的扫描页。'
+              : '已在本机读取。点文件名可预览和选择页码。')
         status.classList.toggle('danger', !!issues.length)
       } finally {
         busy = false
@@ -9890,7 +10780,185 @@ const Sources = (() => {
       }
     }
   }
+  // Keep schedule and textbook deictics separate. A restriction in a later
+  // field can only reduce what an earlier step allowed, never add a page.
+  const scheduleWords = /课表|课程表|作息|日程|日历|时间表|时间安排|timetable|schedule|calendar/i
+  const materialWords =
+    /教材|课件|讲义|课本|教辅|试卷|笔记|课程(?:资料|材料|原文|附件|文件|第)|学习(?:资料|材料)|幻灯片|slides?/i
+  const globalWords =
+    /(?:全部|所有|任何|每一?[个份])的?(?:资料|附件|文档|材料|文件|原图|照片|图片)|\ball\s+(?:files|materials|images)\b/i
+  const locator = /第.{1,15}(?:页|张|份|本|工作表)|\d+\s*页|首页|末页|尾页|最后一页|(?:\bpage\s*|\bp\.?)\d+/i
+  const confidential =
+    /隐私|机密|保密|私密|敏感|个人信息|学号|身份证|住址|密钥|口令|密码|confidential|private/i
+  const denySend =
+    /(?:不(?:可|可以|要|能|会|许|允许|想|希望|方便|打算|愿意|需要|用|必|得)?|请勿|禁止|严禁|别|勿|禁止将)(?:再|给模型|向云端|向模型|把|将)?(?:上传|发送|上交|交给|分享|外传|泄露|附上|发|传)|(?:不|禁止)出(?:本机|设备)|仅限本地|do not send|don't send/i
+  const denyOther =
+    /跳过|略过|排除|去除|忽略|剔除|去掉|除外|屏蔽|删去|免传|不要|别用|不读|不看|不允许|不用|不要用|禁止|除去|\b(?:except|ignore|skip|exclude|omit)\b/i
+  const onlyPages =
+    /(?:只|仅)(?:允许|想|能|需|要)?(?:看|读|选|发送|使用|用|学|分析|上传|发|传|参考|处理|把|将)|\bonly\b/i
+  function clauses(raw, origin) {
+    const result = []
+    for (const sentence of String(raw || '').split(/[。；;！!？?\n]+/u)) {
+      let group = null
+      for (const part of sentence.split(/[，,](?!\s*[0-9零〇一二三四五六七八九十百两])/u)) {
+        if (!part.trim()) continue
+        const compact = part.replace(/\s+/g, '')
+        const calendar = scheduleWords.test(compact),
+          material = materialWords.test(compact)
+        const kind =
+          globalWords.test(compact) || (calendar && material)
+            ? 'all'
+            : calendar
+              ? 'schedule'
+              : material
+                ? 'materials'
+                : ''
+        if (!group || (kind && kind !== group.kind)) {
+          group = { kind: kind || origin || 'all', text: '', mixed: false }
+          result.push(group)
+        }
+        group.mixed ||= calendar && material
+        group.text += (group.text ? '，' : '') + part
+      }
+    }
+    return result
+  }
+  function ruleInfo(group) {
+    const text = group.text,
+      compact = text.replace(/\s+/g, '')
+    const imageBan = !SourceScope.picturesAllowed(text)
+    const page = locator.test(text)
+    const privatePage = confidential.test(compact)
+    const unrelated =
+      /不(?:要|用)?(?:直接)?发(?:送)?(?:给我|我)?(?:答案|解析|提示|结果|解答|废话)|别发(?:送)?答案/.test(
+        compact,
+      )
+    const transmit =
+      page ||
+      privatePage ||
+      imageBan ||
+      /资料|文件|附件|教材|原文|课件|作息|课表|课程表|课程材料|上传|云端|模型|仅限本地|外传|(?:不|禁止)出(?:本机|设备)|发(?:送)?$/.test(
+        compact,
+      )
+    const reject = (denySend.test(compact) || denySend.test(text)) && transmit && !unrelated
+    const hard =
+      imageBan ||
+      reject ||
+      (page && (privatePage || denyOther.test(compact) || onlyPages.test(compact))) ||
+      (privatePage && /(?:含|有|是|属于|涉及|严禁|禁止)/.test(compact))
+    return { ...group, imageBan, reject, page, privatePage, hard }
+  }
+  function restrictions(profile, target, extra = '') {
+    const groups = [
+      ...clauses(profile?.schedule, 'schedule'),
+      ...clauses(profile?.courses, 'materials'),
+      ...clauses(profile?.preferences),
+      ...clauses(extra),
+    ]
+      .filter((g) => g.kind === 'all' || g.kind === target)
+      .map(ruleInfo)
+      .filter((r) => r.hard)
+    return [...new Map(groups.map((rule) => [rule.text, rule])).values()]
+  }
+  function privacyKey(profile) {
+    return JSON.stringify(restrictions(profile, 'materials').map((r) => r.text))
+  }
+  function scopeWithPrivacy(selected, question, options) {
+    const target = options.purpose === 'schedule' ? 'schedule' : 'materials'
+    const personal =
+      options.profile ||
+      (options.purpose === 'lesson' && typeof data !== 'undefined' ? data.planner?.profile : null)
+    const query = clauses(question, target)
+      .filter((g) => g.kind === 'all' || g.kind === target || !ruleInfo(g).hard)
+      .map((g) => g.text)
+      .join('，')
+    const bounds = SourceScope.resolve(selected, query)
+    if (!selected.length) return bounds
+    const rules = restrictions(
+      personal,
+      target,
+      [options.preferences, options.purpose === 'lesson' ? question : ''].filter(Boolean).join('\n'),
+    )
+    const uncertain = () => {
+      throw Error(
+        '无法安全确定哪些资料可以发送。请把课表和教材的隐私要求分开写，或在原文预览中指定允许的页码。',
+      )
+    }
+    const complete = selected.map((d) => ({
+      ...d,
+      pages: Array.from({ length: d.totalPages }, (_, i) => ({ number: i + 1 })),
+    }))
+    for (const rule of rules) {
+      const { text, page, imageBan, reject, privatePage } = rule
+      if ((rule.mixed && page) || (reject && !page && !imageBan && globalWords.test(text))) uncertain()
+      if (imageBan) bounds.imagesAllowed = false
+      const policy = SourceScope.resolve(complete, text)
+      const excluded = policy.hasExclusions
+      if (policy.missing.length || policy.refs.has(0)) uncertain()
+      if ((privatePage || (reject && !imageBan)) && !excluded) uncertain()
+      // An image-only prohibition should not narrow the text search.
+      if (!excluded && (!page || !onlyPages.test(text))) continue
+      const allowed = new Set(policy.files.flatMap((d) => d.pages.map((p) => d.id + ':' + p.number)))
+      bounds.files = bounds.files
+        .map((d) => ({ ...d, pages: d.pages.filter((p) => allowed.has(d.id + ':' + p.number)) }))
+        .filter((d) => d.pages.length)
+      if (!bounds.files.length && policy.refs.size)
+        throw Error(
+          '选定资料或文字范围中没有第 ' + [...policy.refs].slice(0, 8).join('、') + ' 页或片段，请核对页码。',
+        )
+      if (!bounds.files.length)
+        throw Error('按隐私设置排除后没有可用资料，尚未发出请求。请核对允许发送的文件和页码。')
+      for (const warning of policy.warnings)
+        if (!bounds.warnings.includes(warning)) bounds.warnings.push(warning)
+    }
+    return bounds
+  }
+
+  // For a long lesson read adjacent pages from the cited chapter first. Use a
+  // local text match only to place the window, never to widen the allowed set.
+  function lessonWindow(list, options, query, count, chars = Infinity) {
+    if (list.length <= count && list.reduce((n, p) => n + p.text.length, 0) <= chars) return list
+    const keys = new Set((options.refs || []).map((p) => p.sourceId + ':' + p.page))
+    const chapter = String(options.chapter || '').trim()
+    let center = list.findIndex((p) => keys.has(p.sourceId + ':' + p.page))
+    if (center < 0 && chapter) center = list.findIndex((p) => p.text.includes(chapter))
+    if (center < 0 && query && chars !== Infinity) {
+      const hints = String(query).match(/[\u4e00-\u9fff]{2,8}|[a-z0-9]{3,20}/gi) || []
+      let top = 0
+      list.forEach((p, i) => {
+        const score = hints.slice(0, 12).reduce((n, h) => n + Number(p.text.includes(h)), 0)
+        if (score > top) {
+          center = i
+          top = score
+        }
+      })
+    }
+    const start = center < 0 ? 0 : Math.max(0, Math.min(center, list.length - count))
+    const result = []
+    for (let n = 0; n < list.length && result.length < count; n++) {
+      const index = (start + n) % list.length
+      if (list[index].text.length > chars) continue
+      result.push(index)
+      chars -= list[index].text.length
+    }
+    return result.sort((a, b) => a - b).map((i) => list[i])
+  }
   async function collect(space, question, options = {}) {
+    const isCatalog = options.purpose === 'catalog'
+    const isSchedule = options.purpose === 'schedule'
+    // A standalone data query needs the matched rows and header, while a
+    // course lesson should use its complete chapter whenever it fits.
+    const standaloneTable =
+      space.scope !== 'full' &&
+      !options.chapter &&
+      !options.refs?.length &&
+      !space.course &&
+      space.selection.length > 0 &&
+      space.selection.every((s) => {
+        const doc = byId(s.id)
+        return /\.(?:csv|tsv)$/i.test(doc?.file || doc?.title || '')
+      })
+    const isLesson = options.purpose === 'lesson' && !standaloneTable
     const selected = [],
       pictures = [],
       warnings = new Set(),
@@ -9899,6 +10967,7 @@ const Sources = (() => {
       size = 0
     const rules = space.selection.map((v) => ({ ...v }))
     for (const rule of rules) {
+      options.signal?.throwIfAborted()
       if (isCalendar(byId(rule.id))) {
         if (options.purpose !== 'schedule' || !options.date)
           throw Error('日历只能用于时间安排，请移除后在私人定制的第一步选入。')
@@ -9909,22 +10978,29 @@ const Sources = (() => {
         continue
       }
       const original = await read(rule.id)
+      options.signal?.throwIfAborted()
       if (original.pages.some((p) => /^\s*BEGIN:VCALENDAR\s*$/im.test(p.text)))
         throw Error('检测到日历原文。请用 ICS 文件上传到时间安排，避免泄露事件详情。')
       const guarded = Outbound.pages(original.pages)
       const title = byId(rule.id)?.title || original.name
       const doc = { ...original, name: Outbound.redact(original.name), pages: guarded.pages }
       if (guarded.masked || title !== Outbound.redact(title))
-        warnings.add('检测到疑似密钥或口令，发送文字已遮挡。请核对节选与原图。')
+        warnings.add('检测到疑似密钥或口令，相关文字已遮挡，含凭据的原图不会发送。')
       if (doc.kind === 'calendar') throw Error('请将日历另存为 .ics 后，在时间安排中选入。')
       const name = clip(Outbound.redact(title), 70)
       const pages = range(rule.range || '', doc.pages.length)
-      let images = range(rule.pictures || '', doc.pages.length) || new Set()
-      // A scanned document under the image limit has all pages preselected.
-      // Narrow that automatic set together with the student's manual range.
-      if (pages && images.size === doc.pages.length && byId(rule.id)?.meta?.scan) {
-        images = new Set([...images].filter((n) => pages.has(n)))
-      }
+      const images = range(rule.pictures || '', doc.pages.length) || new Set()
+      if (rule.pictures == null && (isCatalog || isSchedule || isLesson))
+        for (const page of doc.pages) if (page.image && !page.text.trim()) images.add(page.number)
+      const restrict =
+        pages &&
+        (isCatalog ||
+          isSchedule ||
+          isLesson ||
+          (images.size === doc.pages.length && byId(rule.id)?.meta?.scan))
+      for (const n of images)
+        if ((restrict && !pages.has(n)) || doc.pages[n - 1].text !== original.pages[n - 1].text)
+          images.delete(n)
       const subset = doc.pages.filter((p) => !pages || pages.has(p.number))
       const allowed = doc.pages.flatMap((p) => {
         if (!pages || pages.has(p.number)) return [p]
@@ -9933,32 +11009,69 @@ const Sources = (() => {
       selected.push({ ...doc, pages: allowed, totalPages: doc.pages.length })
       pageCount += subset.length
       size += subset.reduce((s, p) => s + (p.text.trim() ? p.text.length : 0), 0)
-      for (const w of doc.warnings || []) warnings.add(name + ' · ' + w)
+      if (isCatalog && pageCount > 9999)
+        throw Error('所选课程资料超过 9999 页或片段。请按课程分开整理，尚未发送资料。')
+      for (const w of doc.warnings || []) {
+        if (
+          w.includes('图片不含可检索文字') ||
+          (images.size &&
+            w.includes('页未读到文字') &&
+            subset.every((p) => p.text.trim() || images.has(p.number))) ||
+          (images.size && w.startsWith('PDF 文字层') && subset.every((p) => images.has(p.number)))
+        )
+          continue
+        warnings.add(name + ' · ' + w)
+      }
       if (pages && pages.size < doc.pages.length)
         warnings.add(name + ' · 只选了 ' + pages.size + ' / ' + doc.pages.length + ' 页或片段的文字。')
       for (const number of images) {
         const p = doc.pages[number - 1]
         if (!p.image) throw Error('这页材料不能作为图片发送。')
-        pictures.push({
-          sourceId: doc.id,
-          page: number,
-          label: name + ' · ' + p.label,
-          image: true,
-          text: '',
-        })
+        for (let i = 1; i <= (p.figures?.length || 1); i++) {
+          pictures.push({
+            sourceId: doc.id,
+            page: number,
+            label: clip(name + ' · ' + p.label, 450) + (p.figures?.length ? ' · 图 ' + i : ''),
+            image: true,
+            text: '',
+            ...(p.figures?.length ? { figure: i } : {}),
+          })
+          if (isCatalog && pictures.length > 9999) throw Error('课程图片总数超过 9999 张，请按学科分开整理。')
+        }
       }
       if (!subset.some((p) => p.text.trim()) && !images.size)
         throw Error(doc.name + ' 没有可用文字，请点资料名，填入想要分析的图片页码。')
     }
-    const limit = space.scope === 'full' ? 250000 : 40000
+    const limit = space.scope === 'full' || isSchedule || isLesson ? 250000 : 40000
     // A request for a specific page is a constraint even when the entire file
     // would fit. Validate it against the manually allowed pages before rendering.
-    const bounds = SourceScope.resolve(selected, question)
+    if (
+      busy.length &&
+      restrictions(options.profile, 'schedule').some(
+        (r) =>
+          r.reject &&
+          !r.imageBan &&
+          !r.page &&
+          (globalWords.test(r.text) || /日历|占用时段|忙碌时间|课表|作息/.test(r.text)),
+      )
+    )
+      throw Error('作息设置限制发送日历或课表，请确认允许使用的时间信息。没有发送日历时段。')
+    const bounds = scopeWithPrivacy(selected, question, options)
     const { refs, files: targets, missing, query, imagesAllowed } = bounds
     for (const note of bounds.warnings) warnings.add(note)
     const permitted = new Set(targets.flatMap((doc) => doc.pages.map((t) => doc.id + ':' + t.number)))
-    const pics = imagesAllowed ? pictures.filter((img) => permitted.has(img.sourceId + ':' + img.page)) : []
-    if (pics.length > 8) throw Error('一次最多附八张图。请限定页码或减少选中的图片。')
+    if (!imagesAllowed && pictures.length && !targets.some((d) => d.pages.some((p) => p.text.trim())))
+      throw Error('当前资料只有原图，隐私设置只允许发送文字。未上传图片，请先提供文字版。')
+    let pics = imagesAllowed ? pictures.filter((img) => permitted.has(img.sourceId + ':' + img.page)) : []
+    if (isLesson && pics.length > 8) {
+      const total = pics.length
+      pics = lessonWindow(pics, options, query, 8)
+      warnings.add('本课附上与章节相关的 8 / ' + total + ' 张原图，其余图片未发送。')
+    }
+    if (isSchedule && pics.length > 24)
+      throw Error('本次共有 ' + pics.length + ' 张作息图，最多可发送 24 张。请在资料预览中仅选有效的课表页。')
+    if (!isSchedule && !isCatalog && pics.length > 8)
+      throw Error('一次最多附八张图。请限定页码或减少选中的图片。')
     if (pics.length < pictures.length)
       warnings.add(
         '按本次资料范围已排除 ' + (pictures.length - pics.length) + ' 张附图。请核对实际选中的页码和图片。',
@@ -9984,6 +11097,49 @@ const Sources = (() => {
           throw Error('第 ' + page + ' 页没有可读文字。请先在资料预览中选择对应原图。')
       }
     }
+    if (isCatalog) {
+      const picturesByPage = new Set(pics.map((p) => p.sourceId + ':' + p.page))
+      const sources = []
+      for (const doc of targets) {
+        const name = clip(Outbound.redact(byId(doc.id)?.title || doc.name), 140)
+        const skipped = []
+        for (const page of doc.pages) {
+          const image = picturesByPage.has(doc.id + ':' + page.number)
+          if (!page.text.trim() && !image) {
+            skipped.push(page.number)
+            continue
+          }
+          const figures = image ? page.figures?.length || 0 : 0
+          for (let i = 1; i <= (figures || 1); i++) {
+            if (sources.length >= 9999) throw Error('课程页和内嵌图片超过 9999 项，请按课程分开整理。')
+            sources.push({
+              id: 'S' + (sources.length + 1),
+              role: 'course',
+              sourceId: doc.id,
+              page: page.number,
+              label: clip(name + ' · ' + page.label, 460) + (figures ? ' · 图 ' + i : ''),
+              text: i === 1 ? page.text : '',
+              ...(image ? { image: true } : {}),
+              ...(figures ? { figure: i } : {}),
+            })
+          }
+        }
+        if (skipped.length)
+          warnings.add(
+            name +
+              ' · 第 ' +
+              clip(compactRange(skipped), 120) +
+              ' 页或片段无可读文字，且未附原图，未参与整理。',
+          )
+      }
+      if (!sources.length && selected.length) throw Error('选定页内没有文字或允许发送的原图。')
+      return {
+        sources,
+        warnings: [...warnings],
+        pageCount: sources.length,
+        size: sources.reduce((n, s) => n + s.text.length, 0),
+      }
+    }
     const all = targets.flatMap((d) =>
       d.pages
         .filter((p) => p.text.trim())
@@ -9993,7 +11149,8 @@ const Sources = (() => {
     const fits = selectedSize <= limit && all.length + pics.length <= 150
     const full =
       fits && size === selectedSize && targets.length === selected.length && pics.length === pictures.length
-    if (!fits && space.scope === 'full')
+    if (!fits && isSchedule) throw Error('课表超过 25 万字或 150 个片段，请在资料预览中仅选有效的课表页。')
+    if (!fits && space.scope === 'full' && !isLesson)
       throw Error('超出所选模型的本轮全文范围。请限定页码，或改为按问题选段。')
     const headingDocs = refs.size
       ? targets.map((t) => ({ ...t, pages: t.pages.filter((p) => refs.has(p.number)) }))
@@ -10004,7 +11161,9 @@ const Sources = (() => {
         : []
     const pieces = fits
       ? all
-      : Materials.select(targets, query, limit - extra.reduce((n, p) => n + p.text.length, 0))
+      : isLesson
+        ? lessonWindow(all, options, query, 150 - pics.length, limit)
+        : Materials.select(targets, query, limit - extra.reduce((n, p) => n + p.text.length, 0))
     let added = 0
     for (const p of extra)
       if (!pieces.some((f) => f.page === p.page && f.sourceId === p.sourceId && f.text.includes(p.text))) {
@@ -10036,8 +11195,6 @@ const Sources = (() => {
             size +
             ' 字）。未附上的原文无法参与本轮分析。',
         )
-      if (!size && pics.length)
-        warnings.add('选取的扫描资料中没有可提取的文字。本次只附上所列的 ' + pics.length + ' 张图片。')
       if (!fits && targets.some((d) => d.kind === 'xlsx' || /\.(csv|tsv)$/i.test(d.name)))
         warnings.add('长表按完整行节选并尽量附上表头。统计与拟合只代表所引数据行。')
       const skipped = [...refs].filter((page) => !sources.some((s) => s.page === page))
@@ -10046,9 +11203,38 @@ const Sources = (() => {
           '受篇幅限制，第 ' + skipped.slice(0, 12).join('、') + ' 页或片段未入选。可缩小范围重试。',
         )
     }
-    const images = []
-    if (!options.timeOnly) for (const p of pics) images.push(await picture(p.sourceId, p.page))
-    return { sources, images, pageCount, full, size, warnings: [...warnings], busy }
+    const pixels = options.timeOnly ? [] : await images(pics, options.signal)
+    return { sources, images: pixels, pageCount, full, size, warnings: [...warnings], busy }
+  }
+  function catalogPages(profile, options = {}) {
+    return collect(profile.materials, profile.courses, { ...options, profile, purpose: 'catalog' })
+  }
+  async function restrictCatalog(profile, previous, options = {}) {
+    const { sources } = await catalogPages(profile, options)
+    const byPage = new Map(sources.map((s) => [s.sourceId + ':' + s.page + ':' + (s.figure || 1), s]))
+    const result = []
+    for (const s of previous) {
+      const allowed = byPage.get(s.sourceId + ':' + s.page + ':' + (s.figure || 1))
+      if (!allowed) continue
+      if (s.text && !allowed.text.includes(s.text))
+        throw Error('本章原文已变化，未发送旧内容。请重新整理当前资料。')
+      const row = { ...s }
+      if (!allowed.image) {
+        delete row.image
+        delete row.figure
+      }
+      if (row.image || row.text.trim()) result.push(row)
+    }
+    if (!result.length) throw Error('本章没有符合当前资料选择和隐私设置的出处，未发送旧资料。')
+    return result
+  }
+  async function fingerprint(id, signal) {
+    signal?.throwIfAborted()
+    const blob = await fileOp('get', id)
+    if (!blob || !byId(id)) throw Error('课程原图已不在本机，请从知识库重新选入。')
+    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
+    signal?.throwIfAborted()
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
   }
   // The weekly preview uses exactly the same selected text as the cloud request.
   // Do not render image pixels or expose calendar text during local preview.
@@ -10056,11 +11242,12 @@ const Sources = (() => {
     const selection = timeOnly
       ? profile.calendar.selection.filter((rule) => !isCalendar(byId(rule.id)))
       : profile.calendar.selection
-    return collect(
-      { ...profile.calendar, selection },
-      '课表 作息 时间 星期 日期 第几节 休息 上课 下课 ' + profile.schedule,
-      { purpose: 'schedule', date, timeOnly },
-    )
+    return collect({ ...profile.calendar, selection }, profile.schedule || '', {
+      purpose: 'schedule',
+      date,
+      timeOnly,
+      profile,
+    })
   }
   function reference(run, id) {
     const source = run.sources.find((s) => s.id === id)
@@ -10071,21 +11258,29 @@ const Sources = (() => {
     )
     const target = $('#cited')
     if (source.image) {
-      target.textContent = '正在读取本机原图…'
-      picture(source.sourceId, source.page)
+      const media = document.createElement('div')
+      media.textContent = '正在读取本机原图…'
+      target.append(media)
+      picture(source.sourceId, source.page, source.figure || 1)
         .then((url) => {
           const img = new Image()
           img.alt = source.label
           img.src = url
-          target.replaceChildren(img)
+          media.replaceChildren(img)
         })
-        .catch(() => (target.textContent = '原图已不可用。'))
-    } else target.append(showText(source.text, source.label))
+        .catch(() => (media.textContent = '原图已不可用。'))
+    }
+    if (source.text) target.append(showText(source.text, source.label))
   }
   return {
     bind,
     panel,
     collect,
+    catalogPages,
+    privacyKey,
+    restrictCatalog,
+    images,
+    fingerprint,
     schedule,
     reference,
     read,
@@ -10131,7 +11326,9 @@ async function exportLesson(space, run, returnOnly = false) {
     model: run.metadata.model,
   }
   const [styles, scripts, fontCss] = await Promise.all([
-    Promise.all(['style.css', 'study.css', 'studio.css', 'scene.css', 'flow.css'].map(read)),
+    Promise.all(
+      ['style.css', 'study.css', 'studio.css', 'scene.css', 'flow.css', 'lesson-flow.css'].map(read),
+    ),
     Promise.all(
       [
         'vendor/katex/katex.min.js',
@@ -10747,6 +11944,16 @@ const Personal = (() => {
       parts +
       ')(?:我们?|本人|我这边|这边|只有|只能|只|都|也|就|会|能|可以|想|要|得|打算|准备|安排|有空|在|从|:){0,6}$',
   )
+  // Use a meal to disambiguate a clock written directly beside it. A meal
+  // without clocks has no implicit start, duration or daily recurrence.
+  function mealPeriod(before, after) {
+    const meal =
+      /([早午晚])(?:饭|餐|(?<=午)[休睡])(?:时间|时段)?(?:是|为|:|从|在)?$/.exec(before) ||
+      /^(?:我|要|去|吃|留给|留作|安排|是|为|的){0,3}([早午晚])(?:饭|餐|(?<=午)[休睡])(?![前后]|[之以][前后])/.exec(
+        after,
+      )
+    return meal && { 早: '早上', 午: '中午', 晚: '晚上' }[meal[1]]
+  }
   function parseClock(
     raw,
     { inherit = '', spoken = '', anchor = null, next = false, qualified = false, spanStart = false } = {},
@@ -10831,23 +12038,93 @@ const Personal = (() => {
   const wd = (s) => WD.indexOf(s.replace(/天/, '日'))
   const weekdayToken =
     '(?:本|这|下下|下|上)?周(?:[一二三四五六日天](?:至|到|~|-)(?:周)?[一二三四五六日天]|[一二三四五六日天末])'
+  const calendarDay =
+    '(?:\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}|(?:\\d{4}年)?' + numberText + '月' + numberText + '[日号])'
+  const relativeDay = '(?:今天|明天|次日|大后天|后天|昨天|前天)'
+  const namedDay = '(?:本|这|下下|下|上)?周[一二三四五六日天末]'
+  const connector = '(?:(?:开始|起)?(?:一直)?(?:到|至|~|—|–|-|→))'
+  const abbreviatedRange = new RegExp(
+    '(' +
+      numberText +
+      '月' +
+      numberText +
+      ')(?=' +
+      connector +
+      '(?:' +
+      numberText +
+      '月)?' +
+      numberText +
+      '[日号])',
+    'g',
+  )
+  const calendarRange = calendarDay + connector + '(?:' + calendarDay + '|' + numberText + '[日号])'
+  const relativeRange = relativeDay + connector + relativeDay
+  const weekdayRange = namedDay + connector + namedDay
+  // Match an inclusive date range before either endpoint. Without this,
+  // “12月22日至12月24日全天休息” applies only to its last date.
   const dateText =
-    '(?:\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}|(?:\\d{4}年)?' +
-    numberText +
-    '月' +
-    numberText +
-    '[日号]|今天|明天|次日|大后天|后天|昨天|前天|每天|工作日|' +
-    weekdayToken +
+    '(?:' +
+    [
+      calendarRange,
+      relativeRange,
+      weekdayRange,
+      calendarDay,
+      relativeDay,
+      '每天',
+      '工作日',
+      weekdayToken,
+    ].join('|') +
     ')'
+  const datePair = new RegExp(
+    '^(' + calendarDay + ')' + connector + '(' + calendarDay + '|' + numberText + '[日号])$',
+  )
+  const relativePair = new RegExp('^(' + relativeDay + ')' + connector + '(' + relativeDay + ')$')
+  const weekdayPair = new RegExp('^(' + namedDay + ')' + connector + '(' + namedDay + ')$')
+  const offsets = { 今天: 0, 明天: 1, 次日: 1, 后天: 2, 大后天: 3, 昨天: -1, 前天: -2 }
+  const weekOffsets = { 上: -1, 本: 0, 这: 0, 下: 1, 下下: 2 }
+  function calendarBounds(left, right, target) {
+    const parts = (s) =>
+      s
+        .replace(/[日号]$/, '')
+        .split(/[年月/-]/)
+        .map(chinese)
+    const a = parts(left),
+      b = parts(right)
+    const first = a.at(-2),
+      last = b.at(-2) ?? first
+    const rolls = first > last ? 1 : 0
+    const [year, month] = dateAt(target).split('-').map(Number)
+    const y0 = a.length === 3 ? a[0] : b.length === 3 ? b[0] - rolls : year - (rolls && month <= last ? 1 : 0)
+    const y1 = b.length === 3 ? b[0] : y0 + rolls
+    const day = (y, m, n) => ordinal(y + '-' + String(m).padStart(2, '0') + '-' + String(n).padStart(2, '0'))
+    return [day(y0, first, a.at(-1)), day(y1, last, b.at(-1))]
+  }
   function matchesDate(token, d, base) {
     if (token === '每天') return true
     if (token === '工作日') return weekday(d) < 5
-    const offsets = { 今天: 0, 明天: 1, 次日: 1, 后天: 2, 大后天: 3, 昨天: -1, 前天: -2 }
     if (Object.hasOwn(offsets, token)) return d === base + offsets[token]
+    const pair = datePair.exec(token)
+    if (pair) {
+      const [a, b] = calendarBounds(pair[1], pair[2], d)
+      return a !== null && b !== null && d >= a && d <= b
+    }
+    const relative = relativePair.exec(token)
+    if (relative) return d >= base + offsets[relative[1]] && d <= base + offsets[relative[2]]
+    const week = weekdayPair.exec(token)
+    if (week) {
+      const first = week[1].endsWith('末') ? 5 : wd(week[1].at(-1))
+      const last = week[2].endsWith('末') ? 6 : wd(week[2].at(-1))
+      const distance = (last - first + 7) % 7
+      if (week[1].length === 2 && week[2].length === 2) return (weekday(d) - first + 7) % 7 <= distance
+      const monday = (value) => base - weekday(base) + 7 * weekOffsets[value.slice(0, -2)]
+      const start = week[1].length > 2 ? monday(week[1]) + first : monday(week[2]) + last - distance
+      const end = week[2].length > 2 ? monday(week[2]) + last : start + distance
+      return d >= start && d <= end
+    }
     if (token.includes('周')) {
       const [prefix, days] = token.split(/周(.+)/)
       if (prefix) {
-        const start = base - weekday(base) + 7 * { 上: -1, 本: 0, 这: 0, 下: 1, 下下: 2 }[prefix]
+        const start = base - weekday(base) + 7 * weekOffsets[prefix]
         if (d < start || d >= start + 7) return false
       }
       const w = weekday(d)
@@ -10867,7 +12144,7 @@ const Personal = (() => {
   const rangeText =
     '(?<span>(?<from>' +
     clockText +
-    ')(?:起|开始)?(?:-|~|至|到|—|–|一一|→)(?<next>次日|第二天|翌日|明天|隔天)?(?<until>' +
+    ')(?:起|开始)?(?:一直)?(?:-|~|至|到|—|–|一一|→)(?<next>次日|第二天|翌日|明天|隔天)?(?<until>' +
     clockText +
     '))'
   const edgeText = '(?<bound>(?<edge>' + clockText + ')(?<side>之前|以前|之后|以后|(?<!一)起|前|后))'
@@ -10879,11 +12156,45 @@ const Personal = (() => {
   const fullRest =
     /^(?:我|我们|请|每|和|及|就|先|都|打算|只|也|直接|安排|要|想|决定|准备|暂时|还是|这天|那天|:){0,6}(?:休息(?:日|一天)?|放假一天|不(?:要|能|用|想|许|需要|可以|打算)?(?:再|去|安排|排)?(?:任何)?学(?:习)?(?:任务|时间)?|(?:无法|暂停|停止|免于|没(?:有)?(?:时间|办法|法|精力)|请勿|别再|别)(?:再|安排|排)?学(?:习)?|没(?:有)?空|不安排任何学习|不(?:要)?(?:安排|排)任何学习任务)(?:了|吧|啦|哦|哈|呢)?$/
   const calendarTerms = new RegExp(dateText, 'g')
+  // A day named before "only" is a local exception (周日只在晚上学习).
+  // A clear restriction before the first day selects the weekdays themselves.
+  const onlyPrefix =
+    /(?:只(?:有|在|能|可以|安排|想|允许|限|可|排)|仅(?:有|限|在|能|可|允许|安排|排))(?:在|从|安排|学习|于|每|排课){0,3}$/
+  const onlyDays =
+    /^(?:我|本人|请|给我|帮我|学习时间|我的学习时间|:){0,4}(?:只(?:有|在|能|可以|安排|允许|限|可|排)|仅(?:有|限|在|能|可|允许|安排|排)?)(?:在|从|安排|学习|于|每|排课){0,3}$/
+  const dayLimit = (clause, tokens) => {
+    const first = tokens.find((t) => t.groups.date)
+    if (!first || first.groups.date === '每天' || !onlyDays.test(clause.slice(0, first.index))) return false
+    if (ambiguous.test(clause) || /(?:举例|假设|比如|偏好|喜欢|除外|例外|最好)/.test(clause)) return false
+    // "只在周一学习物理" is about one subject, not a ban on all the others.
+    const what = clause
+      .slice(first.index)
+      .replace(calendarTerms, '')
+      .replace(/^(?:和|及|与|或|的)+/, '')
+    return !/(?:学习|复习|安排|自习|学|排)(?!习|课(?:程)?$|时间|任务|计划|了|的|吧|学习)[一-鿿A-Za-z]{2,}/.test(
+      what,
+    )
+  }
+  const wholeRest = (text) => {
+    const core = text
+      .replace(calendarTerms, '')
+      .replace(/(?<!不)希望/g, '')
+      .replace(
+        /^(?:从|在|我|本人|每|请|都|也|就|绝对|一律|坚决|严格|完全|一概|任何时候|务必|均|和|与|及|这几天|这天|那天){0,8}/,
+        '',
+      )
+    return (
+      fullRest.test(core) ||
+      /^(?:严禁|禁止|请勿|勿|别|不(?:要|能|可|许|允许|希望|打算|想|用|得)?)(?:再|给我|帮我|安排|排|做|进行|任何|新的){0,6}(?:学习(?:任务|计划|课程|活动)?|排课|排|课|课程|任务|安排|自习|复习|上自习)(?:了|吧|啦)?$/.test(
+        core,
+      )
+    )
+  }
   const studyActions = '学习|上自习|自习|复习|预习|温习|做题|刷题|看书|读书|写作业|背单词'
   const noStudy = new RegExp(
     '(?:不(?:要|想|能|许|必|打算|愿意|愿|希望|(?:太|怎么|大)?(?:方便|适合)|可以|需要|得|用)?|别|禁止|请勿|勿|无法|没(?:有)?(?:办法|法|精力|打算))(?:让我|给我|帮我|再|从|在|去|被|继续|进行|任何|把|这个时段|这段时间){0,5}(?:' +
       studyActions +
-      '|学(?!校)|安排|排|用来学习)',
+      '|学(?!校)|安排|排|用来学习)|(?:严禁|不允许)(?:再|给我|帮我|任何|进行){0,4}(?:学习|排|安排)',
   )
   const otherPerson = new RegExp(
     '^(?:但(?:是)?|不过|而|可是|至于|是|属于)?(?:' +
@@ -10901,11 +12212,18 @@ const Personal = (() => {
     'g',
   )
   const studyTime = new RegExp(
-    '(?:空闲|有空|可用|可支配|自由支配|自由时间|空余时间|空档|空挡|只(?:能)?安排|只有|仅限|^(?:都)?可以$|可(?:以)?排|能(?:够)?安排|可以安排|可安排|' +
+    '(?:空闲|有空|可用|可支配|自由支配|自由时间|空余时间|空档|空挡|只(?:能)?安排|只有|仅限|^我?都?(?:可以|行)$|^我都?(?:是空的|空着)$|可(?:以)?排|能(?:够)?安排|可以安排|可安排|' +
       studyActions +
       '|能学(?:习)?|可以学(?:习)?|可学(?:习)?|只能学(?:习)?|学(?:习)?时间|有时间)',
   )
-  const softTime = (v, p) => ambiguous.test(p?.kind === 'blocked' ? v.replace(/希望/g, '') : v)
+  const preference = /偏爱|偏好|喜欢|习惯|更适合|更想/
+  const softTime = (v, p) =>
+    ambiguous.test(p?.kind === 'blocked' ? v.replace(/希望/g, '') : v) ||
+    (p?.kind !== 'blocked' &&
+      (preference.test(v) || (/通常|平时|一般/.test(v) && !/有空|空闲|可用|有时间|可以学|能学/.test(v))))
+  const freeHeading =
+    /^(?:我|本人|都|的){0,3}(?:有空|有时间|空闲|可用|可以安排|能学(?:习)?|可以(?:学习)?|可学习)(?:的?时间|的?时段)?$/
+  const remainingTime = /^(?:其余|其他|其它|剩下|余下|别的)的?(?:时间|时段)/
   function purpose(v) {
     const text = v
       .replace(cancelled, '')
@@ -10922,6 +12240,12 @@ const Personal = (() => {
         text,
       )
     if (blocked) return { kind: 'blocked', label: blocked[0] }
+    if (
+      /^(?:我|本人|请|帮我|给我){0,3}(?:只允许|仅允许|只排在|只安排在|仅安排在|仅限|只能)(?:在|安排|从)?$/.test(
+        text,
+      )
+    )
+      return { kind: 'available', label: '限定学习时间' }
     const free = studyTime.exec(text)
     if (free) return { kind: 'available', label: free[0] }
     if (
@@ -10941,23 +12265,27 @@ const Personal = (() => {
         .replace(/\r/g, '')
         .replace(/[ \t]+/g, '')
         .replace(/礼拜|星期/g, '周')
+        .replace(abbreviatedRange, '$1日')
         .replace(/这周/g, '本周')
         .replace(/今日|本日/g, '今天')
         .replace(/明日/g, '明天')
         .replace(/每日|(?<![今明昨后前])天天/g, '每天')
         .replace(/(^|[,、。;!\n])第二天/g, '$1次日')
         .replace(/点钟/g, '点')
+        .replace(/(有空|空闲|自由支配|可以学|学习|能学|可用|有时间)(?=除了?|除去|避开|扣除)/g, '$1,')
+        .replace(/(点半?|:[0-5]\d)(?:和|以及|与|还有)(?=[早午晚](?:饭|餐|休))/g, '$1,')
         .replace(periodChange, ',$&')
         .replace(/([今明昨])(早|晚|晨)(?:上)?/g, (_, d, t) => d + '天' + (t === '晚' ? '晚上' : '早上'))
         .replace(/(?<!最)(早|晚)(?=[0-9一二三四五六七八九十两])/g, '$1上')
         .replace(
-          /周([一二三四五六日天])((?:[、和及,](?:周)?[一二三四五六日天])+)/g,
-          (_, a, t) => '周' + a + t.replace(/[、和及,](?:周)?([一二三四五六日天])/g, '和周$1'),
+          /((?:本|下下|下|上)?周)([一二三四五六日天])((?:[、和及,](?:周)?[一二三四五六日天](?!次|点|时|刻|个|整|天|小时|分钟))+)/g,
+          (_, week, a, t) =>
+            week + a + t.replace(/[、和及,](?:周)?([一二三四五六日天])/g, '和' + week + '$1'),
         )
         // Keep a duration instruction next to a clock range from turning
         // “有空每学半小时休息十分钟” into a whole afternoon of blocked time.
         .replace(
-          /(:[0-5]\d|点半?|有空|空闲|可以学习|可以学|能学习|能学|学习)(?=每(?:学|次|段|轮)|(?:两|2)个任务之间|学习时段之间|学[^,。]{1,18}后休息)/g,
+          /(:[0-5]\d|点半?|有空|空闲|可以学习|可以学|能学习|能学|学习)(?=每(?:学|次|段|轮)|一次(?:至少|最少|最多)|(?:两|2)个任务之间|学习时段之间|学[^,。]{1,18}后休息)/g,
           '$1,',
         )
         .replace(/([今明昨后]天)[、,]([今明昨后]天)/g, '$1和$2')
@@ -10967,10 +12295,16 @@ const Personal = (() => {
     const target = ordinal(date, true),
       base = ordinal(baseDate, true)
     const found = { available: [], blocked: [] },
+      wholeDays = [],
+      specified = new Set(),
+      exclusive = [],
       warnings = new Set()
     if (typeof text !== 'string' || !text.trim()) return { available: [], blocked: [], warnings: [] }
     if (text.length > 30000) warnings.add('文字超过 30000 字，末尾部分未自动解析。')
-    let dates = [],
+    let hasDayLimit = false,
+      selectedDay = false,
+      exclusivePriority = 0,
+      dates = [],
       previousPart = '',
       heading = null,
       lastStudy = []
@@ -10986,11 +12320,20 @@ const Personal = (() => {
       lastStudy = []
       const candidates = []
       let prior = null,
+        dayList = false,
         narrow = false
       for (const clause of sentence.split(/[,、]+/)) {
         if (!clause) continue
+        if (/举例|例如|比如|示例|例子|假设/.test(clause)) {
+          warn('举例或假设中的时段未作为硬性限制。')
+          break
+        }
         const tokens = [...clause.matchAll(lex)]
         const intervals = tokens.filter((t) => !t.groups.date)
+        const selectsDays =
+          dayLimit(clause, tokens) ||
+          (dayList && tokens[0]?.index === 0 && tokens[0].groups.date && intervals.length > 0)
+        dayList = Boolean(selectsDays)
         if (!intervals.length) {
           const datesHere = tokens.filter((t) => t.groups.date).map((t) => t.groups.date)
           if (datesHere.length) {
@@ -11017,6 +12360,28 @@ const Personal = (() => {
           // entire day. Only adopt whole-day exclusions with no narrower scope.
           narrow = narrow || subday.test(clause)
           const p = purpose(clause)
+          if (
+            selectsDays &&
+            (p?.kind === 'available' || /排课$/.test(clause)) &&
+            /(?:有空|有时间|可用|空闲|学习|自习|排课|安排课程|复习|可以学|能学|允许学)$/.test(clause)
+          ) {
+            hasDayLimit = true
+            selectedDay ||= applies(target)
+          }
+          // “周日除了…，其余时间都可以” defines a whole day only
+          // when the exclusion itself directly follows that date. Never
+          // widen “周日上午除了…” to an entire Sunday.
+          if (
+            candidates[0]?.dayException &&
+            !datesHere.length &&
+            !found.available.length &&
+            remainingTime.test(clause) &&
+            freeHeading.test(clause.replace(remainingTime, '')) &&
+            candidates.every((c) => c.scope === dates && c.purpose?.kind === 'blocked')
+          ) {
+            if (applies(target)) found.available.push([0, 1440, '其余时间可用'])
+            continue
+          }
           // “有空，但这段时间不想学习” is a correction to this particular
           // window. Do not attach “其他时间不要排” or a different subject.
           const tail = clause.replace(
@@ -11029,17 +12394,27 @@ const Personal = (() => {
             (fullRest.test(tail) || /^(?:别排|不排|不要排|不方便|没时间|留空)$/.test(tail))
           if (p && prior && (!prior.purpose || correction) && !softTime(clause, p) && !datesHere.length)
             prior.purpose = p
-          else if (
-            !narrow &&
-            !softTime(clause, p) &&
-            fullRest.test(clause.replace(calendarTerms, '').replace(/(?<!不)希望/g, ''))
-          ) {
+          else if (!narrow && !softTime(clause, p) && wholeRest(clause)) {
             if (applies(target)) found.blocked.push([0, 1440, p?.kind === 'blocked' ? p.label : '休息'])
-          } else if (p && !ambiguous.test(clause) && /[:为是]$/.test(clause)) heading = p
+          } else if (
+            p &&
+            !softTime(clause, p) &&
+            (/[:为是]$/.test(clause) ||
+              (!narrow &&
+                p.kind === 'available' &&
+                freeHeading.test(clause.replace(calendarTerms, '').replace(/^[每和及与或]+/, ''))))
+          )
+            heading = p
+          else if (p?.kind === 'blocked' && /吃饭|[早午晚](?:饭|餐)|午休/.test(clause))
+            warn('用餐或午休没有写明起止时间，未自动划定时段。')
           else if (
             p &&
-            /上午|晚上|午后|下午|早上|中午|白天|日间|点|时|忙|有课/.test(clause) &&
-            !(prior?.purpose?.kind === 'available' && /^(?:其余|其他|别的)(?:时间|时段)/.test(clause))
+            (periodWord.test(clause) || /早晚|点|时|忙|有课/.test(clause)) &&
+            !(
+              (prior?.purpose?.kind === 'available' ||
+                candidates.some((c) => c.all && c.purpose?.kind === 'available')) &&
+              remainingTime.test(clause)
+            )
           )
             warn('有日程未写明具体起止时间，未自动划定时段。')
           previousPart = clause.match(periodWord)?.[0] || previousPart
@@ -11074,6 +12449,9 @@ const Personal = (() => {
           const leading = prefix + before,
             combined = leading + after
           prefix = ''
+          // “全天最多学习两小时” is a quantity, not permission to use
+          // each hour of that date. Leave it for the pacing parser.
+          if (g.all && /小时|分钟|刻钟|\d分|min(?:ute)?s?|hours?|[\d.]h\b/i.test(combined)) continue
           if (otherPerson.test(leading) || otherPerson.test(after)) {
             previousPart = ''
             prior = null
@@ -11084,6 +12462,15 @@ const Personal = (() => {
           const head = purpose(leading),
             tail = purpose(after)
           let p = (tail && !(tokens[i + 1] && /[:为是]$/.test(after)) ? tail : head) || heading
+          if (selectsDays && !p && !after) p = { kind: 'available', label: '限定学习时间' }
+          const specifyDay =
+            g.span &&
+            prior?.all &&
+            prior.purpose?.kind === 'available' &&
+            !previousDate &&
+            /^(?:从|计划从|具体是|即|也就是|具体时间为|具体时间是)$/.test(leading) &&
+            (!p || p.kind === 'available')
+          if (specifyDay) p = prior.purpose
           if (head?.kind === 'blocked' && tail?.kind === 'available' && (i === 0 || previousDate)) p = head
           const negative = noStudy.exec(combined)
           if (negative)
@@ -11101,14 +12488,17 @@ const Personal = (() => {
             warn('有学习限制涉及特定地点或对象，未自动当作可用时段。')
             continue
           }
-          if (/(?:除了?|排除)$/.test(leading)) {
+          if (/(?:除了?|除去|排除)$/.test(leading)) {
             if (!tail || (/^(?:除外|[以之]外)/.test(after) && tail.kind === 'available'))
               p = { kind: 'blocked', label: '明确排除' }
             else if (/^[以之]外/.test(after) && tail.kind === 'blocked')
               p = { kind: 'available', label: '仅此时段' }
           }
           if (head && !tail && /[:为是]$/.test(before)) heading = head
-          if (softTime(combined, p) || /(?:不是|并非)(?:不|没|无)/.test(combined)) {
+          if (
+            softTime(combined, p) ||
+            /(?:不是|并非)(?:不|没|无)|(?:不(?:要|想|是|能|应)?|请勿|别)(?:只|仅)/.test(combined)
+          ) {
             warn('含不确定或偏好措辞的时间未作为硬性限制。')
             continue
           }
@@ -11127,7 +12517,7 @@ const Personal = (() => {
             early = false
           if (g.span) {
             const start = parseClock(g.from, {
-              spoken: before.match(meridian)?.[1],
+              spoken: before.match(meridian)?.[1] || mealPeriod(before, after) || '',
               inherit: previousPart,
               spanStart: true,
             })
@@ -11197,8 +12587,22 @@ const Personal = (() => {
           if (applies(target) && a < Math.min(b, 1440)) segments.push([a, Math.min(b, 1440)])
           if (b > 1440 && (!dates.length || applies(target - 1)))
             segments.push([Math.max(0, a - 1440), b - 1440])
+          if (selectsDays && p?.kind === 'available' && !early) {
+            hasDayLimit = true
+            selectedDay ||= segments.length > 0
+          }
           if (!segments.length) continue
+          if (specifyDay) candidates.pop()
+          const only =
+            selectsDays || (applies(target) && onlyPrefix.test(leading.replace(/[和及与或]+$/, '')))
           prior = {
+            all: !!g.all,
+            span: !!g.span,
+            exclusive: only,
+            dayException:
+              (!!previousDate || (dates.length && heading?.kind === 'available')) &&
+              /^我?(?:除了?|除去|扣除)(?:[早午晚](?:饭|餐)|午休)?$/.test(leading),
+            scope: dates,
             segments,
             purpose: p,
             spokenContext,
@@ -11206,19 +12610,35 @@ const Personal = (() => {
             negative: !!negative,
             resume: /继续|接着|恢复/.test(combined),
             allowList:
-              /^(?:和|及|与|还有|以及|或|从|在)?$/.test(before) && /^(?:和|及|与|还有|以及|或)?$/.test(after),
+              (only || /^(?:和|及|与|还有|以及|或|从|在|\/)?$/.test(before)) &&
+              /^(?:和|及|与|还有|以及|或|\/)?$/.test(after),
           }
           candidates.push(prior)
         }
       }
-      let connected = true
+      // A student may say “全天有空” and then spell out the actual
+      // morning/afternoon/evening windows. Keep gaps between listed spans.
+      // A list of activities or exclusions does not narrow the day this way.
+      const broad = candidates[0]
+      if (
+        broad?.all &&
+        broad.purpose?.kind === 'available' &&
+        candidates.length >= 3 &&
+        candidates.slice(1).every((c) => c.scope === broad.scope && c.span && !c.purpose && c.allowList)
+      ) {
+        candidates.shift()
+        for (const c of candidates) c.purpose = broad.purpose
+      }
+      let connected = true,
+        onlyScope = null
       for (let j = 0; j < candidates.length; j++) {
         const c = candidates[j]
         let p = c.purpose
-        if (!p && c.allowList) {
+        if (!p && c.allowList && !c.all) {
           const nearby = []
           for (const step of [-1, 1])
             for (let k = j + step; k >= 0 && k < candidates.length; k += step) {
+              if (candidates[k].all) break
               if (candidates[k].purpose) {
                 nearby.push(candidates[k].purpose)
                 break
@@ -11251,15 +12671,40 @@ const Personal = (() => {
             warnings.add('时间未区分凌晨和下午，未作为硬性限制。可写“下午两点”或“02:00”。')
           continue
         }
-        if (p?.kind === 'available') lastStudy.push(...c.segments)
-        if (p) for (const [a, b] of c.segments) found[p.kind].push([a, b, p.label])
-        else if (warnings.size < 12) warnings.add('有时间段未说明用于学习还是另有安排，暂未采用。')
+        if (p?.kind === 'available') {
+          lastStudy.push(...c.segments)
+          // A subsequent sentence can qualify “全天” too. Only explicit
+          // availability for the same dates narrows it, never a class or a
+          // single activity such as reading at a particular hour.
+          if (c.all) wholeDays.push([c.scope.join('|'), p.label])
+          else if (c.span && freeHeading.test(p.label)) specified.add(c.scope.join('|'))
+          // “每天可学…，周日只在…学习” is an exception. Apply it to
+          // this date's list only, regardless of sentence order, keeping
+          // every declared block from both the general and specific rules.
+          if (c.exclusive) onlyScope = c.scope
+          if (onlyScope === c.scope) {
+            const priority = c.scope.some((d) => d !== '每天') ? 2 : 1
+            if (priority > exclusivePriority) exclusive.length = 0
+            if (priority >= exclusivePriority) {
+              exclusivePriority = priority
+              for (const [a, b] of c.segments) exclusive.push([a, b, p.label])
+            }
+          }
+        }
+        if (!p) {
+          if (warnings.size < 12) warnings.add('有时间段未说明用于学习还是另有安排，暂未采用。')
+        } else if (!c.all || p.kind === 'blocked') {
+          for (const [a, b] of c.segments) found[p.kind].push([a, b, p.label])
+        }
       }
       heading = null
       previousPart = ''
     }
+    for (const [scope, label] of wholeDays) if (!specified.has(scope)) found.available.push([0, 1440, label])
+    if (hasDayLimit && !selectedDay) found.blocked.push([0, 1440, '不在指定学习日期内'])
     return {
-      available: windows(labelled(found.available)),
+      available: windows(labelled(exclusive.length ? exclusive : found.available)),
+      ...(exclusive.length ? { exclusive: true } : {}),
       blocked: windows(labelled(found.blocked)),
       warnings: [...warnings],
     }
@@ -11294,9 +12739,15 @@ const Personal = (() => {
       unsafe = true
       return fallback
     }
+    const minSession = pacingLimit(options.minSession, '单次学习下限', 0)
     const maxSession = pacingLimit(options.maxSession, '单次学习上限', 1440)
+    const maxSessions = pacingLimit(options.maxSessions, '每日学习次数上限', 1440)
     const gap = pacingLimit(options.minBreak, '最短休息间隔', 0)
-    const paced = options.maxSession != null || gap > 0
+    const paced = minSession > 0 || options.maxSession != null || options.maxSessions != null || gap > 0
+    if (minSession > maxSession) {
+      warn('单次学习下限 ' + minSession + ' 分钟超过上限 ' + maxSession + ' 分钟，暂停自动安排。')
+      unsafe = true
+    }
     function readIntervals(rows, name, block) {
       const result = []
       if (rows != null && !Array.isArray(rows)) {
@@ -11368,6 +12819,8 @@ const Personal = (() => {
       }
     }
     const budget = clamp(Math.floor(limit ?? 0) - reservedMinutes, 0, 1440)
+    const sessionBudget = Math.max(0, maxSessions - reservations.size)
+    if (reservations.size > maxSessions) warn('已有课时超过每日学习次数上限，保留原记录。')
     if (options.maxMinutes != null && reservedMinutes > 0)
       warn('当天已保留 ' + reservedMinutes + ' 分钟，本次最多可再安排 ' + budget + ' 分钟。')
     // The original commitment consumes the study budget once. Its break
@@ -11375,6 +12828,7 @@ const Personal = (() => {
     const rests = []
     if (firstStart > 0) rests.push([0, firstStart, '前一天学习后休息'])
     if (lastEnd < 1440) rests.push([lastEnd, 1440, '次日学习前休息'])
+    if (reserved.some(([a, b]) => b - a < minSession)) warn('已有时段不足单次学习下限，保留原记录。')
     if (reserved.some(([a, b]) => b - a > maxSession)) warn('已有时段超过单次学习上限，保留原记录。')
     if (gap) {
       let last = null
@@ -11388,8 +12842,11 @@ const Personal = (() => {
     const hasLocal = list(options.available).length > 0,
       hasRemote = list(draft.available).length > 0
     const noWindows = !hasLocal && !hasRemote
-    const allowed = hasLocal && hasRemote ? intersect(local, remote) : hasLocal ? local : remote
-    if (hasLocal && hasRemote && !allowed.length) warn('明确的学习窗口与草稿没有交集，不另造可用时间。')
+    // A weekly draft may echo only the hours it used. Explicit student
+    // windows take precedence on request, never over either set of blocks.
+    const intersectBoth = hasLocal && hasRemote && options.preferLocalWindows !== true
+    const allowed = intersectBoth ? intersect(local, remote) : hasLocal ? local : remote
+    if (intersectBoth && !allowed.length) warn('明确的学习窗口与草稿没有交集，不另造可用时间。')
     if (noWindows && list(draft.slots).length) warn('没有明确可用的学习窗口，未将任务本身视作空闲时间。')
     const display =
       unsafe || after === null ? [] : subtract(allowed, merge([...blocked, [0, after, '已过时间']]))
@@ -11460,6 +12917,10 @@ const Personal = (() => {
         reject(s, '单日候选超过 120 项。')
         continue
       }
+      if (b - a < minSession) {
+        reject(s, '原任务只有 ' + (b - a) + ' 分钟，不足单次学习下限 ' + minSession + ' 分钟。')
+        continue
+      }
       if (b - a > maxSession) {
         reject(s, '完整任务需 ' + (b - a) + ' 分钟，超过单次学习上限 ' + maxSession + ' 分钟。')
         continue
@@ -11511,11 +12972,19 @@ const Personal = (() => {
     for (const t of tasks) {
       const next = new Map()
       const add = (c) => {
-        const key = c.used + '|' + c.left.map((w) => w[0] + '-' + w[1]).join(',')
+        const key =
+          (options.maxSessions == null ? '' : c.count + '|') +
+          c.used +
+          '|' +
+          c.left.map((w) => w[0] + '-' + w[1]).join(',')
         const old = next.get(key)
         if (!old || compare(c, old) < 0) next.set(key, c)
       }
       for (const path of beam) {
+        if (path.count >= sessionBudget) {
+          add({ ...path, positions: [...path.positions, null] })
+          continue
+        }
         if (
           !paced ||
           !t.locked ||
@@ -11573,6 +13042,7 @@ const Personal = (() => {
       if (pos === null) {
         let why = '剩余窗口不足，或与其他任务冲突。'
         if (unsafe || after === null) why = '时间限制信息不完整。'
+        else if (best.count >= sessionBudget) why = '当天最多学习 ' + maxSessions + ' 次，已计入保留的课时。'
         else if (gap && (best.count || rests.length) && best.used + len <= budget) {
           why =
             (locked ? '原定时段不可移动。' : '') +
@@ -11676,17 +13146,60 @@ const Personal = (() => {
   const paceCycle =
     /^(?:每(?:次|轮|段)?|(?=学[^,、]{1,24}后))(?:连续)?(?:学习?|自习|专注(?:学习)?)(?:满|够)?([^,、]{1,24}?)(?:之后|以后|后)?[,、]?((?:就|都|应|再|要|需|必须|然后|至少|最少){0,4}(?:休息|歇一歇|歇|停歇)[^,、]{1,30})$/
   const between =
-    /^(?:(?:(?:相邻的?|每)?(?:两|2|各)?(?:次|段|个)?(?:学习|自习)(?:时间段|时段|任务|单元|段)?|(?:相邻的?|每)?(?:两|2)(?:个任务|段)|相邻的?(?:任务|时段)|段)(?:之间|中间|间(?!隔)|(?=间隔))|每(?:次|段|轮)学习(?:完|结束)?(?:之后|以后|后))/
+    /^(?:(?:(?:相邻的?|每)?(?:两|2|各)?(?:次|段|个)?(?:学习|自习)(?:时间段|时段|任务|单元|段)?|(?:相邻的?|每)?(?:两|2)(?:个任务|段)|相邻的?(?:任务|时段)|段)(?:之间|中间|间(?!隔)|(?=间隔))|每(?:次|段|轮)学习(?:完|结束)?(?:之后|以后|后)|课间(?=.{0,6}(?:休息|间隔)))/
   const paceSoft =
     /[?「」“”"『』]|比如|例如|举例|例子|示例|假设|假如|如果|倘若|或者|二选一|随意|弹性|不固定|不强制|不要求|不希望|不想|不再|不用|不需要|不必|无需|不要按|不要套|不是|并非|取消|作废|仅供|参考|可选|建议|偏好|偏爱|喜欢|习惯|往常|平时|通常|一般|以前|过去|原来|原先|曾经|之前|上学期|阶段|番茄|试试|试着|能否|可否|可以吗|能不能|行吗|是否|看状态/
   const paceHint = (t) =>
     /(?:分钟|小时|刻钟|[\d一二两三四五六七八九十百]分|min|hour|h\b)/i.test(t) &&
-    /(?:每学|每次|单次|每段|单段|每轮|连续学|间隔|(?:任务|段)之?间|学.{0,30}(?:休息|分钟后|小时后)|最多|至多|最长|不.{0,2}超|上限|只能|控制在|限制在|以内|以下)/.test(
+    /(?:每学|每次|单次|每段|单段|每轮|连续学|间隔|课间.{0,6}休息|(?:任务|段)之?间|学.{0,30}(?:休息|分钟后|小时后)|最多|至多|最长|不.{0,2}超|上限|只能|控制在|限制在|以内|以下)/.test(
       t,
     )
   function durationLimit(s) {
     const n = /^[一二两三]刻钟$/.test(s) ? chinese(s[0]) * 15 : durationText(s)
     return Number.isInteger(n) && n > 0 && n <= 1440 ? n : null
+  }
+  // A course count is distinct from a minute budget. Keep both constraints
+  // when stated. Never infer counts from exercise repetitions or activities.
+  const countHint =
+    /(?:每天|一天|单日|当天|全天|最多|只允许|只排|只上|只安排).{0,22}(?:次|节|堂|个学习时段|只学|仅学|只允许学)/
+  const countRule =
+    /^(?:每天|一天|单日|当天|全天)(?:的)?(?:学习次数|学习|排课|自习)?(最多|至多|只允许|只能|只|仅限|仅|不超过|不能超过|不得超过|上限为|限)?(安排学习|安排|排|上|学习|学|自习|复习)?([0-9零〇一二两三四五六七八九十]{1,3})(?:次(?:课|学习|自习)?|节(?:课)?|堂(?:课)?|个学习时段)$/
+  function sessionCount(t) {
+    const body = t.replace(/^((?:每天|一天|单日|当天|全天))(?:共|合计|累计|总计|一共|总共)/, '$1')
+    const exact = /^(.*(?:次|节|堂))(.{1,18}?)(?:的)?课$/.exec(body)
+    const length = exact && durationLimit(exact[2])
+    const m = countRule.exec(length ? exact[1] : body)
+    if (!m || (!m[1] && m[2] === '上')) return null
+    const n = countText(m[3])
+    if (!Number.isInteger(n) || n < 0 || n > 64) return null
+    return length ? { maxSessions: n, minSession: length, maxSession: length } : { maxSessions: n }
+  }
+  // Require both a *session* and an explicit bound. A daily target, a
+  // suggested length, or the duration of a break cannot set a study floor.
+  const sessionActivity = /^(?:连续|连贯地?)?(?:学习?|自习|专注(?:学习)?|做题|刷题|练习|复习|预习|看书)/
+  const sessionLower = /^(?:至少|最少|最短|下限|不(?:能|得|可|要)?(?:少于|低于|短于))(?:为|是|要|需|有|:)?/
+  function sessionBound(text) {
+    let body = text.replace(/^每天(?=每|单|一次)/, '')
+    const action = sessionActivity.exec(body)?.[0]
+    if (action) body = body.slice(action.length)
+    const unit = /^(?:(?:每|单)(?:次|段|轮)|一次|每个学习(?:时段|单元))(?:的)?/.exec(body)
+    if (!unit && !/^(?:连续|连贯)/.test(action || '')) return null
+    body = body
+      .slice(unit?.[0].length || 0)
+      .replace(/^(?:都|要|必须|需){0,2}/, '')
+      .replace(sessionActivity, '')
+      .replace(/^(?:的)?(?:学习)?(?:时长|时间|时段)/, '')
+    const floor = sessionLower.test(body) || /(?:起步?|以上)$/.test(body)
+    const ceiling = paceUpper.test(body) || /(?:以内|以下)$/.test(body)
+    if (floor === ceiling) return null
+    const n = durationLimit(
+      body
+        .replace(floor ? sessionLower : paceUpper, '')
+        .replace(/^持续/, '')
+        .replace(sessionActivity, '')
+        .replace(/(?:起步?|以上|以内|以下)$/, ''),
+    )
+    return n ? { [floor ? 'minSession' : 'maxSession']: n } : null
   }
   function restLimit(text) {
     const t = text
@@ -11697,7 +13210,7 @@ const Personal = (() => {
       .replace(/(?:的)?(?:休息时间|休息|间隔)$/, '')
     return durationLimit(t)
   }
-  function paceClause(t, dated) {
+  function paceClause(t, dated, allowDailyShorthand = false) {
     t = t.replace(/^每天(?=每|单次|单段|连续学)/, '')
     const cycle = paceCycle.exec(t)
     if (cycle) {
@@ -11727,7 +13240,8 @@ const Personal = (() => {
       .replace(/^(?:安排|持续|允许)/, '')
     // In the study profile, isolated “每段不超过…” is a common shorthand.
     // An explicit activity before the unit would fail the anchored match.
-    if (!first && !paceStudy.test(body) && !/^(?:每|单)(?:段|次)/.test(t)) return null
+    if (!first && !paceStudy.test(body) && !/^(?:每|单)(?:段|次)/.test(t) && !(allowDailyShorthand && daily))
+      return null
     const n = durationLimit(body.replace(paceStudy, '').replace(/(?:以内|以下)$/, ''))
     return n ? { [session ? 'maxSession' : 'maxDaily']: n } : null
   }
@@ -11746,10 +13260,11 @@ const Personal = (() => {
       for (const sentence of line.split(/[。;!]+/)) if (sentence) yield heading + sentence
     }
   }
-  function pacing(text, date, anchor = date) {
+  function pacing(text, date, anchor = date, { includeMinimum = false } = {}) {
     const target = ordinal(date, true),
       base = ordinal(anchor, true)
     const out = { maxSession: null, minBreak: null, maxDaily: null, warnings: [] }
+    if (includeMinimum) out.minSession = null
     if (typeof text !== 'string' || !text.trim()) return out
     const values = {},
       warnings = new Set()
@@ -11758,8 +13273,22 @@ const Personal = (() => {
       /(?:而且|并且|同时|且|并)(?=每|单|两次|两段|学习时段|相邻|连续)/g,
       ',',
     )
-    for (const sentence of paceSentences(original)) {
-      if (!paceHint(sentence)) continue
+    const hinted = (t) =>
+      paceHint(t) ||
+      (includeMinimum && countHint.test(t)) ||
+      (includeMinimum &&
+        /一次|连贯|连续|每个学习(?:时段|单元)/.test(t) &&
+        /至少|最少|最短|下限|少于|低于|短于|起步?|以上/.test(t))
+    for (const line of paceSentences(original)) {
+      if (!hinted(line)) continue
+      // “做题喜欢连贯性的，一次至少半小时” has a distinct explicit
+      // instruction. Keep examples, hypothetical statements and negations soft.
+      const sentence = includeMinimum
+        ? line.replace(
+            /(^|[,、])我?(?:做题|学习|刷题)?喜欢(?:做题|学习|刷题)?(?:连贯|连续)(?:性|一点)?的?(?=[,、])/,
+            '$1',
+          )
+        : line
       const soft =
         ambiguous.test(sentence) ||
         paceSoft.test(sentence) ||
@@ -11773,7 +13302,9 @@ const Personal = (() => {
         sentence,
       )
       const clauses = sentence.split(/[,、]+/)
-      let dates = []
+      let dates = [],
+        afterCount = -1,
+        adjacent = -1
       for (let i = 0; i < clauses.length; i++) {
         let t = clauses[i]
           .replace(/^(?:我|本人|请|帮我|给我|要求|必须|规定|学习节奏|学习要求|现在|:){0,6}/, '')
@@ -11786,7 +13317,20 @@ const Personal = (() => {
         if (here.length) dates = here
         if (dates.length && !dates.some((d) => matchesDate(d, target, base))) continue
         t = t.replace(/^(?:我|请|都|要求|必须|:){0,4}/, '')
-        if (!paceHint(t)) continue
+        // “每次至少半小时，最多一小时” shares the same unit. Never
+        // carry it into another date, another sentence or a daily amount.
+        if (adjacent === i && !here.length && (sessionLower.test(t) || paceUpper.test(t))) t = '每次' + t
+        const dated = dates.length === 1 && !/工作日|周末|(?:至|-|到|~|—|–|→)/.test(dates[0])
+        const count =
+          includeMinimum &&
+          (sessionCount(t) ||
+            (dated && /^(?:最多|只允许|只排|只上|只安排)/.test(t) && sessionCount('当天' + t)))
+        const exact = afterCount === i && !here.length && /^(?:每次|每节课?|每堂课?)(?:学习)?(.+)$/.exec(t)
+        const exactMinutes = exact && durationLimit(exact[1])
+        if (includeMinimum)
+          t = t.replace(/^((?:每天|一天|单日|当天|全天))(?:只允许|仅|只)(?=学习?)/, '$1最多')
+        if (!hinted(t) && !exactMinutes) continue
+        if (!count && !exactMinutes && !paceHint(t) && countHint.test(t)) continue
         if (soft || (unrelated && !/学|自习|专注/.test(t))) {
           warnings.add('有学习节奏带有条件、示例或偏好，保留原话，未自动设为时长限制。')
           continue
@@ -11797,13 +13341,24 @@ const Personal = (() => {
           t = pair
           i++
         }
-        const choice = paceClause(t, dates.length > 0)
+        if (count) afterCount = i + 1
+        const choice =
+          count ||
+          (exactMinutes && { minSession: exactMinutes, maxSession: exactMinutes }) ||
+          (includeMinimum && sessionBound(t)) ||
+          paceClause(t, dates.length > 0, includeMinimum)
+        if (includeMinimum && (choice?.minSession || (choice?.maxSession && !choice.minBreak)))
+          adjacent = i + 1
         const groupTotal =
           choice?.maxDaily &&
           !/^(?:每天|一天|单日|当天|全天)/.test(t) &&
           (dates.length > 1 || dates.some((d) => /工作日|周末|周.+(?:至|-|到|~)/.test(d)))
         if (!choice || groupTotal) {
-          warnings.add('有学习节奏未明确单次上限、休息间隔或每天总量，暂未自动限制。')
+          warnings.add(
+            includeMinimum
+              ? '有学习节奏未明确单次时长限制、休息间隔或每天总量，暂未自动限制。'
+              : '有学习节奏未明确单次上限、休息间隔或每天总量，暂未自动限制。',
+          )
           continue
         }
         for (const [key, n] of Object.entries(choice)) {
@@ -11813,10 +13368,22 @@ const Personal = (() => {
         }
       }
     }
-    const names = { maxSession: '单次学习上限', minBreak: '休息间隔', maxDaily: '每天学习上限' }
+    const names = {
+      maxSessions: '每天学习次数上限',
+      minSession: '单次学习下限',
+      maxSession: '单次学习上限',
+      minBreak: '休息间隔',
+      maxDaily: '每天学习上限',
+    }
     for (const [key, { limits }] of Object.entries(values)) {
       if (limits.size === 1) out[key] = [...limits][0]
       else warnings.add(names[key] + '出现多个不同数值，暂未自动限制。')
+    }
+    if (out.minSession && out.maxSession != null && out.minSession > out.maxSession) {
+      warnings.add(
+        '单次学习下限 ' + out.minSession + ' 分钟超过上限 ' + out.maxSession + ' 分钟，暂只采用上限。',
+      )
+      out.minSession = null
     }
     out.warnings = [...warnings]
     return out
@@ -12004,12 +13571,12 @@ const Personal = (() => {
 
   const ordinal = '[零〇一二两三四五六七八九十0-9]{1,3}'
   const clock =
-    '(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|夜间|白天)?(?:\\d{1,2}:\\d{2}|' +
+    '(?:凌晨|清晨|早上|上午|中午|午后|下午|傍晚|晚上|晚间|夜间|白天)?(?:\\d{1,2}:\\d{2}|' +
     ordinal +
     '[点时](?:半|整|一刻|三刻|钟|' +
     ordinal +
     '分?)?)'
-  const range = new RegExp('^' + clock + '[-~至到—–→](?:次日|第二天|翌日)?' + clock + '$')
+  const range = new RegExp('^' + clock + '(?:一直)?[-~至到—–→](?:次日|第二天|翌日)?' + clock + '$')
   const period = new RegExp('^第?' + ordinal + '(?:[-~至到、,]' + ordinal + ')?节(?:课)?')
   const weekRule =
     /(?:单双|单|双|奇|偶|奇数|偶数|隔)周|[(\[]([单双奇偶])[)\]]|周次|第?[零〇一二两三四五六七八九十\d]{1,3}(?:[-~到至—–、,][零〇一二两三四五六七八九十\d]{1,3})?周(?![一二三四五六日天])|调课|补课通知|停课/
@@ -12022,7 +13589,7 @@ const Personal = (() => {
         .replace(period, '')
         .replace(/^[:/(]/, '')
         .replace(/\)$/, '')
-    return range.test(text) ? text : ''
+    return range.test(text) || /^(?:全天|全日|一?整天)$/.test(text) ? text : ''
   }
   const singleDay = /^(?:星期|周几|日期|上课日期|上课星期|礼拜|day|date|weekday)$/i
   const time =
@@ -12032,9 +13599,9 @@ const Personal = (() => {
   const activity =
     /^(?:课程|课程名|课程名称|课名|活动|内容|事项|安排|作息|用途|状态|任务|事件|course|activity|subject)$/i
   const skip =
-    /^(?:[-—–~_/\\·.]+|无|空|空白|无课|没课|没有课|无安排|未安排|空课|空堂|空教室|没有安排|无课程|无数据|null|none|n\/a)$/i
+    /^(?:[-—–~_/\\·.]+|无|空|(?:课表)?空白|无课|没课|没有课|无安排|未安排|空课|空堂|空教室|没有安排|无课程|无数据|null|none|n\/a)$/i
   const study =
-    /^(?:可(?:以)?|能|适合|可安排)?(?:自主学习|自由学习|独立学习|学习|早自习|晚自习|自习|自修|自学|复习|预习|可用|有空|空闲|自由时间|自由支配|free|freetime|available|self-?study)(?:时间段|时段|时间)?(?:\((?:图书馆|自习室|宿舍)\))?$/i
+    /^(?:可(?:以)?|能|可安排)?(?:自主学习|自由学习|独立学习|学习|早自习|晚自习|自习|自修|自学|复习|预习|可用|有空|空闲|自由时间|自由支配|free|freetime|available|self-?study)(?:时间段|时段|时间)?(?:\((?:图书馆|自习室|宿舍)\))?$/i
   const dayMarker = /(?:星期|周|礼拜)[一二三四五六日天末]|(?:今|明|后|每)天|工作日|\d{4}[-年/]\d{1,2}[-月/]/
   const hourMarker = /(?:\d{1,2}:\d{2}|[\d一二两三四五六七八九十]点)/
 
@@ -12082,6 +13649,11 @@ const Personal = (() => {
       if (weekRule.test(cell)) return warn('weeks')
       if (!span || hourMarker.test(cell)) return warn('hours')
       if (uncertain.test(cell) || cell.length > 240 || !/[\u3400-\u9fffA-Za-z]/.test(cell))
+        return warn('uncertain')
+      if (
+        /偏爱|偏好|喜欢|习惯|希望|优先|尽量|适合学习/.test(cell) &&
+        !/禁止|不能|不可|别排|不安排|不学习|有课/.test(cell)
+      )
         return warn('uncertain')
       const self = study.test(cell)
       if (
@@ -12271,14 +13843,14 @@ const Personal = (() => {
     const unique = new Map()
     for (const item of list(sources)) {
       if (typeof item?.id !== 'string' || !/^S\d{1,4}$/.test(item.id)) continue
-      unique.set(item.id, unique.has(item.id) ? null : item)
+      unique.set(item.id, unique.has(item.id) || item.role === 'schedule' ? null : item)
     }
     return unique
   }
   function normalize(courses, sources) {
     const known = validSources(sources)
     const refs = (v) =>
-      [...new Set(list(v).filter((id) => typeof id === 'string' && known.get(id)))].slice(0, 180)
+      [...new Set(list(v).filter((id) => typeof id === 'string' && known.get(id)))].slice(0, 9999)
     const rows = []
     for (const raw of list(courses)) {
       const name = string(raw?.name, 200)
@@ -12301,7 +13873,7 @@ const Personal = (() => {
             ),
           ].slice(0, 64),
         })
-        if (chapters.length >= 200) break
+        if (chapters.length >= 1000) break
       }
       const titles = new Set(chapters.map((c) => c.title))
       for (const f of list(raw.formulas)) {
@@ -12330,7 +13902,7 @@ const Personal = (() => {
           chapter: titles.has(chapter) ? chapter : '',
           refs: refs(f.refs),
         })
-        if (formulas.length >= 400) break
+        if (formulas.length >= 6000) break
       }
       rows.push({
         name,
@@ -12445,7 +14017,70 @@ const Personal = (() => {
       .map((c) => c.row)
       .join('\n')
   }
-  const api = Object.freeze({ normalize, outline })
+  // Search notation only. The label, expression and physical units remain
+  // untouched, and a power is not equated with an index.
+  const symbols = new Map(
+    Object.entries({
+      alpha: 'α',
+      beta: 'β',
+      gamma: 'γ',
+      delta: 'δ',
+      epsilon: 'ε',
+      varepsilon: 'ε',
+      zeta: 'ζ',
+      eta: 'η',
+      theta: 'θ',
+      vartheta: 'θ',
+      iota: 'ι',
+      kappa: 'κ',
+      lambda: 'λ',
+      mu: 'μ',
+      nu: 'ν',
+      xi: 'ξ',
+      omicron: 'ο',
+      pi: 'π',
+      varpi: 'π',
+      rho: 'ρ',
+      varrho: 'ρ',
+      sigma: 'σ',
+      varsigma: 'σ',
+      tau: 'τ',
+      upsilon: 'υ',
+      phi: 'φ',
+      varphi: 'φ',
+      chi: 'χ',
+      psi: 'ψ',
+      omega: 'ω',
+      nabla: '∇',
+      partial: '∂',
+      int: '∫',
+      oint: '∮',
+      sum: '∑',
+      prod: '∏',
+      infty: '∞',
+      times: '×',
+      cdot: '·',
+      pm: '±',
+      le: '≤',
+      leq: '≤',
+      ge: '≥',
+      geq: '≥',
+    }),
+  )
+  function searchKey(value) {
+    return String(value ?? '')
+      .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+/g, (s) => '^' + s.normalize('NFKC'))
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(
+        /\\(?:mathbf|mathrm|mathcal|mathsf|boldsymbol|mathit|left|right|displaystyle|textstyle)(?![a-z])/g,
+        '',
+      )
+      .replace(/[a-z]{2,}/g, (s) => symbols.get(s) || s)
+      .replace(/[\s\\{}$_]/g, '')
+      .replace(/−/g, '-')
+  }
+  const api = Object.freeze({ normalize, outline, searchKey })
   if (typeof module !== 'undefined' && module.exports) module.exports = api
   root.Atlas = api
 })(globalThis)
@@ -12524,33 +14159,70 @@ const Personal = (() => {
   // one date. An optional numeric daily ceiling is always kept as a hard cap.
   function rhythm(profile, date, today, adjust = '', adjustedOn = today) {
     const detect = cadence().pacing
+    // A statement about one subject must not cap every course. Only adopt
+    // standalone daily limits or a clearly marked combined limit here.
+    const courseLimits = String(profile.courses || '')
+      .normalize('NFKC')
+      .split(/[。;\n]+/)
+      .flatMap((sentence) => {
+        const t = sentence.replace(/\s/g, '')
+        if (/比如|例如|举例|假如|如果|示例|希望|尽量|建议|喜欢|例外|除外|[?？]/.test(t)) return []
+        const all =
+          /(?:^|,)(?:所有|全部|各)(?:课程|学科|科目|门课)(?:加起来|合计|总计|一共|共用)?[:，,]?((?:每天|每日|一天|单日).*)$/.exec(
+            t,
+          )
+        if (all) return [all[1]]
+        if (/^(?:每天|每日|一天|单日)/.test(t)) return [t]
+        const total = /,((?:每日|每天|一天|单日)(?:合计|一共|总共|累计|总计).*)$/.exec(t)
+        return total ? [total[1]] : []
+      })
+      .join('。')
     const parts = detect
       ? [
-          detect(profile.schedule, date, profile.anchor || today),
-          detect(profile.preferences, date, profile.preferredOn || today),
-          detect(adjust, date, adjustedOn),
+          detect(profile.schedule, date, profile.anchor || today, { includeMinimum: true }),
+          detect(courseLimits, date, profile.courseOn || today, { includeMinimum: true }),
+          detect(profile.preferences, date, profile.preferredOn || today, { includeMinimum: true }),
+          detect(adjust, date, adjustedOn, { includeMinimum: true }),
         ]
       : []
     const values = { maxSession: null, minBreak: null, maxDaily: null }
     const notes = new Set()
     for (const entry of parts) {
       for (const msg of entry.warnings || []) notes.add(msg)
+      if (entry.minSession != null) values.minSession = entry.minSession
+      if (entry.maxSessions != null) values.maxSessions = entry.maxSessions
       for (const k of Object.keys(values)) if (entry[k] != null) values[k] = entry[k]
     }
     if (profile.maxMinutes != null) {
       if (values.maxDaily > profile.maxMinutes) notes.add('文字中的总时长高于已设上限，保留较短的每日上限。')
       values.maxDaily = Math.min(values.maxDaily ?? 1440, profile.maxMinutes)
     }
+    if (values.minSession != null && values.maxSession != null && values.minSession > values.maxSession)
+      notes.add('不同描述给出的单次时长要求相互冲突，请核对作息和学习偏好。')
     return { ...values, warnings: [...notes] }
   }
-  function pinnedDays(days, date, clockSlot) {
+  function startedSlots(rooms, date) {
+    return [
+      ...new Set(
+        rooms
+          .filter(
+            (r) =>
+              !r.archived && r.mode !== 'experiment' && r.slotId && r.planDate === date && r.runs?.length,
+          )
+          .map((r) => r.slotId),
+      ),
+    ]
+  }
+  function pinnedDays(days, date, clockSlot, started = []) {
     return days.map((d) =>
-      d.date !== date || (!d.pins?.length && !clockSlot)
+      d.date !== date || (!d.pins?.length && !clockSlot && !started.length)
         ? d
         : {
             ...d,
             slots: d.slots.map((s) =>
-              d.pins?.includes(s.id) || clockSlot === s.id ? { ...s, fixed: true } : s,
+              d.pins?.includes(s.id) || clockSlot === s.id || started.includes(s.id)
+                ? { ...s, fixed: true }
+                : s,
             ),
           },
     )
@@ -12613,7 +14285,8 @@ const Personal = (() => {
     const blocked = [...list('blocked'), ...a.blocked, ...b.blocked, ...c.blocked]
     const warnings = new Set([...a.warnings, ...b.warnings, ...c.warnings])
     const extra =
-      !/(?:只|仅)(?:有|在|能|想|限|安排|放在|于|可以)/.test(adjust) &&
+      !c.exclusive &&
+      !/(?:只|仅)(?:有|在|能|想|限|安排|放在|于|可以|允许|排)/.test(adjust) &&
       adjust
         .split(/[，,。；;！\n]/)
         .some(
@@ -12622,8 +14295,8 @@ const Personal = (() => {
               part,
             ) && /(?:点|[：:]|早晨|清晨|下午|晚上|中午|上午|空闲)/.test(part),
         )
-    const only = /(?:只|仅)(?:有|在|能|想|限|安排|放在|于|可以)|除此以外|其余时间/.test(profile.preferences)
-    let available = hand.length ? hand : [...a.available, ...b.available]
+    const only = b.exclusive || /(?:只|仅)(?:放在|于)|除此以外|其余时间/.test(profile.preferences)
+    let available = hand.length ? hand : a.exclusive ? a.available : [...a.available, ...b.available]
     if (only && b.available.length) {
       const original = hand.length ? hand : a.available
       available = original.length
@@ -12666,7 +14339,8 @@ const Personal = (() => {
       images.push(...(piece.images || []))
       warnings.push(...(piece.warnings || []))
     }
-    if (images.length > 8) throw Error('课表和课程资料合计最多附八张图。请点资料名修改附图范围。')
+    if (images.length > 24 || (materials.images?.length && images.length > 8))
+      throw Error('作息附图最多 24 张，合并课程资料时最多八张图。')
     if (sources.length > 180 || sources.reduce((n, s) => n + s.text.length + s.label.length, 0) > 300000)
       throw Error('本次资料超过 180 个片段或 30 万字。请在课表或课程资料中缩小页码范围。')
     return { sources, images, warnings }
@@ -12869,6 +14543,22 @@ const Personal = (() => {
       refs.join('\n')
     )
   }
+  // A continuous opening may have several sources and labels. Treat touching
+  // boundaries as continuous when measuring a session's minimum length.
+  function continuous(raw) {
+    const result = []
+    for (const r of [...raw].sort((a, b) => a.start.localeCompare(b.start))) {
+      const item = result.at(-1)
+      if (!item || item.end < r.start) {
+        result.push({ ...r })
+        continue
+      }
+      if (r.end > item.end) item.end = r.end
+      if (r.label && item.label !== r.label)
+        item.label = [item.label, r.label].filter(Boolean).join('、').slice(0, 300)
+    }
+    return result
+  }
   // A feasibility check before a paid request. Do not assume that all gaps in
   // a calendar are study hours if no hours have been offered.
   function feasibility({ date, after, days, limits, fixed }) {
@@ -12884,24 +14574,35 @@ const Personal = (() => {
         blocked: limits.blocked,
         available: named ? limits.available : [{ start: '00:00', end: '24:00' }],
         minBreak: limits.minBreak,
+        minSession: limits.minSession,
         maxSession: limits.maxSession,
+        maxSessions: limits.maxSessions,
         maxMinutes: limits.maxDaily,
       },
     )
     const reserved = fixed.reduce((sum, s) => sum + duration(s), 0)
     const left = limits.maxDaily == null ? null : Math.max(0, Math.floor(limits.maxDaily) - reserved)
-    const intervals = report.available
+    const leftSessions = limits.maxSessions == null ? null : Math.max(0, limits.maxSessions - fixed.length)
+    const intervals = continuous(report.available)
     const reason =
-      left === 0 || limits.maxSession === 0
-        ? '当天的学习时长上限已用完。'
-        : !intervals.length
-          ? after === '24:00'
-            ? '今天已经没有新的排程时间。'
-            : named
-              ? '按当前作息和占用，这一天没有可以新增的学习空档。'
-              : '按已知约束，这一天没有可排的空档。'
-          : ''
-    return { available: reason || !named ? [] : intervals, reason, left, reserved }
+      limits.minSession != null && limits.maxSession != null && limits.minSession > limits.maxSession
+        ? '单次学习的最短时长高于最长时长，需要先核对。'
+        : leftSessions === 0
+          ? '当天的学习次数上限已用完。'
+          : left === 0 || limits.maxSession === 0
+            ? '当天的学习时长上限已用完。'
+            : limits.minSession &&
+                ((left != null && left < limits.minSession) ||
+                  (intervals.length && !intervals.some((r) => duration(r) >= limits.minSession)))
+              ? '没有足够时间连续学习 ' + limits.minSession + ' 分钟。'
+              : !intervals.length
+                ? after === '24:00'
+                  ? '今天已经没有新的排程时间。'
+                  : named
+                    ? '按当前作息和占用，这一天没有可以新增的学习空档。'
+                    : '按已知约束，这一天没有可排的空档。'
+                : ''
+    return { available: reason || !named ? [] : intervals, reason, left, reserved, leftSessions }
   }
   function feedbackBasis(days, date) {
     const since = shift(date, -21)
@@ -12951,6 +14652,7 @@ const Personal = (() => {
     date,
     today,
     clockSlot = null,
+    started = [],
     adjustedOn = today,
     after = earliest(date, today),
     days = [],
@@ -12969,7 +14671,7 @@ const Personal = (() => {
     if (!profile.courses.trim() && !profile.materials.selection.length)
       throw Error('请写下想学的内容，或上传课程资料。')
     if (model === 'deepseek-v4-pro' && images.length) throw Error('本次含图片，请选择 DeepSeek Flash。')
-    const safeDays = pinnedDays(days, date, clockSlot)
+    const safeDays = pinnedDays(days, date, clockSlot, started)
       .filter((d) => d.date <= date && d.date >= shift(date, -21))
       .map((d) => ({
         date: d.date,
@@ -12995,6 +14697,8 @@ const Personal = (() => {
     if (fromFiles.blocked.length || fromFiles.available.length) limits.timetable = fromFiles
     const pace = rhythm(profile, date, today, adjust, adjustedOn)
     Object.assign(limits, { maxSession: pace.maxSession, minBreak: pace.minBreak, maxDaily: pace.maxDaily })
+    if (pace.maxSessions != null) limits.maxSessions = pace.maxSessions
+    if (pace.minSession != null) limits.minSession = pace.minSession
     limits.warnings.push(...pace.warnings)
     // Merge local calendar constraints without retaining event metadata.
     for (const item of [...calendarBusy].sort((a, b) => a.start.localeCompare(b.start))) {
@@ -13042,7 +14746,13 @@ const Personal = (() => {
           s.start + '–' + s.end + ' 的保留时段与当前占用重叠。请核对记录，未开始的固定安排可先解除固定。',
         )
     }
-    const capacity = feasibility({ date, after, days: pinnedDays(days, date, clockSlot), limits, fixed })
+    const capacity = feasibility({
+      date,
+      after,
+      days: pinnedDays(days, date, clockSlot, started),
+      limits,
+      fixed,
+    })
     const courseSources = sources
       .filter((s) => s.role !== 'schedule')
       .map((s) => ({ ...s, label: scrub(s.label), text: scrub(s.text) }))
@@ -13078,6 +14788,8 @@ const Personal = (() => {
           可用: limits.available,
           禁学: limits.blocked,
           学习总分钟上限: limits.maxDaily,
+          每日最多学习次数: limits.maxSessions,
+          单段至少分钟: limits.minSession,
           单段分钟上限: limits.maxSession,
           段间最少休息分钟: limits.minBreak,
         }),
@@ -13141,6 +14853,24 @@ const Personal = (() => {
     }
     return {
       payload,
+      context: clean(
+        short(
+          [
+            responseContext(days, date, adjust),
+            analysis.summary,
+            '实际进度（未填不算失败）',
+            records
+              .slice(0, 100)
+              .map((r) => JSON.stringify(r))
+              .join('\n')
+              .slice(0, 32000),
+            profile.includeLearning ? studySummary(studyHistory) : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          58000,
+        ),
+      ),
       analysis,
       limits,
       capacity,
@@ -13150,6 +14880,7 @@ const Personal = (() => {
       fixed,
       adjustedOn,
       clockSlot,
+      started,
       feedbackBasis: feedbackBasis(safeDays, date),
       sources: picked,
       profile: structuredClone(profile),
@@ -13179,7 +14910,7 @@ const Personal = (() => {
   function resolve(state, job, ev, after = job.payload.after) {
     const { date, adjust } = job.payload
     const previous = state.days.find((d) => d.date === date)
-    const catalog = uuid(),
+    const catalog = job.archiveId || uuid(),
       now = new Date().toISOString()
     const snapshots = job.reuse?.sources || job.sources
     const allowed = snapshots.filter((s) => s.role !== 'schedule')
@@ -13197,27 +14928,48 @@ const Personal = (() => {
         if (f.chapter && !c.chapters.some((ch) => ch.title === f.chapter)) f.chapter = ''
     }
     const used = new Set()
+    // Keep both identities. A classroom points at the slot ID and its
+    // references point at the catalog used when the lesson was first opened.
+    const reserved =
+      previous?.slots.filter(
+        (s) => frozen(s, after, previous) || job.clockSlot === s.id || job.started?.includes(s.id),
+      ) || []
+    const duplicate = (item) =>
+      job.program &&
+      reserved.some(
+        (s) =>
+          s.start === item.start &&
+          s.end === item.end &&
+          s.course === item.course &&
+          (s.chapter || '') === (item.chapter || '') &&
+          s.title === item.title,
+      )
     const raw = {
       ...ev.plan,
       date,
-      slots: ev.plan.slots.map(({ carryFrom, ...s }) => {
-        const prior =
-          typeof carryFrom === 'string' && /^U(?:[1-9]|1[0-5])$/.test(carryFrom)
-            ? job.pending?.[Number(carryFrom.slice(1)) - 1]
-            : carryFrom
-              ? null
-              : quotedContinuation(s, job.pending)
-        const match =
-          prior &&
-          prior.id &&
-          !used.has(prior.id) &&
-          prior.course === s.course &&
-          (!s.chapter || !prior.chapter || s.chapter === prior.chapter)
-        if (match) used.add(prior.id)
-        const ch = courses.find((c) => c.name === s.course)?.chapters.find((c) => c.title === s.chapter)
-        const refs = job.reuse ? ch?.refs || [] : (s.refs || []).filter((v) => validRefs.has(v))
-        return { ...s, ...(match ? { carryFrom: prior.id } : {}), refs: [...refs] }
-      }),
+      slots: ev.plan.slots
+        .filter((item) => !duplicate(item))
+        .map(({ carryFrom, ...s }) => {
+          const prior =
+            typeof carryFrom === 'string' && /^U(?:[1-9]|1[0-5])$/.test(carryFrom)
+              ? job.pending?.[Number(carryFrom.slice(1)) - 1]
+              : carryFrom
+                ? null
+                : quotedContinuation(s, job.pending)
+          const match =
+            prior &&
+            prior.id &&
+            !used.has(prior.id) &&
+            prior.course === s.course &&
+            (!s.chapter || !prior.chapter || s.chapter === prior.chapter)
+          if (match) used.add(prior.id)
+          const chapters = courses.find((c) => c.name === s.course)?.chapters || []
+          const titles = [s.chapter, ...(s.related || [])]
+          const refs = job.reuse
+            ? [...new Set(titles.flatMap((title) => chapters.find((ch) => ch.title === title)?.refs || []))]
+            : (s.refs || []).filter((v) => validRefs.has(v))
+          return { ...s, ...(match ? { carryFrom: prior.id } : {}), refs: [...refs] }
+        }),
     }
     const options = {
       date,
@@ -13225,15 +14977,16 @@ const Personal = (() => {
       available: job.limits.available,
       blocked: job.limits.blocked,
       maxMinutes: job.limits.maxDaily ?? job.profile.maxMinutes,
+      minSession: job.limits.minSession,
+      preferLocalWindows: job.program === true,
       maxSession: job.limits.maxSession,
+      maxSessions: job.limits.maxSessions,
       minBreak: job.limits.minBreak,
-      days: pinnedDays(state.days, date, job.clockSlot),
+      days: pinnedDays(state.days, date, job.clockSlot, job.started),
     }
     if (courses.length) options.courses = courses.map((c) => c.name)
     const clean = cadence().reconcile(raw, options)
-    const locked = structuredClone(
-      previous?.slots.filter((s) => frozen(s, after, previous) || job.clockSlot === s.id) || [],
-    )
+    const locked = structuredClone(reserved)
     const slots = [...locked, ...clean.slots.map((s) => ({ ...s, id: uuid(), catalog }))].sort((a, b) =>
       a.start.localeCompare(b.start),
     )
@@ -13280,8 +15033,16 @@ const Personal = (() => {
       a.date.localeCompare(b.date),
     )
     // Keep the original evidence per version, even after tomorrow's file order changes.
-    state.catalogs.push({ id: catalog, date: day.date, courses, sources, profile })
-    if (courses.length || !state.courses.length) Object.assign(state, { courses, sources, current: catalog })
+    let record = state.catalogs.find((c) => c.id === catalog)
+    if (!record) {
+      record = { id: catalog, date: day.date, courses, sources, profile }
+      if (update.periodEnd) record.end = update.periodEnd
+      if (update.coverage) record.coverage = update.coverage
+      if (update.edition) record.edition = update.edition
+      state.catalogs.push(record)
+    }
+    if (courses.length || !state.courses.length)
+      Object.assign(state, { courses: record.courses, sources: record.sources, current: catalog })
     if (
       scrub(state.adjustments[day.date]) === day.adjust &&
       (!day.adjustedOn ||
@@ -13304,8 +15065,10 @@ const Personal = (() => {
     hasInput,
     recorded,
     frozen,
+    startedSlots,
     setAdjustment,
     feasibility,
+    continuous,
     feedbackBasis,
     subsequentFeedback,
     rhythm,
@@ -13323,6 +15086,1369 @@ const Personal = (() => {
   })
   if (isNode) module.exports = api
   root.Strategy = api
+})(globalThis)
+
+;
+/* program.js */
+// A program is committed atomically after all requested dates have passed the
+// same calendar reconciliation used by the daily view. No local lesson templates.
+;((root) => {
+  'use strict'
+  const node = typeof module !== 'undefined' && module.exports
+  const strategy = () => (node ? require('./strategy.js') : root.Strategy)
+  const clean = (v) => (node ? require('./privacy.js') : root.Outbound).redact(String(v || ''))
+  const span = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 86400000) + 1
+  const minute = (s) => Number(s.slice(0, 2)) * 60 + Number(s.slice(3))
+  const length = (v) => minute(v.end) - minute(v.start)
+  const add = (start, n) => strategy().shift(start, n)
+  function count(text) {
+    if (/^\d+$/.test(text)) return Number(text)
+    const chars = '零一二三四五六七八九'
+    const digits = text.replaceAll('两', '二').split('十')
+    const n = (s) => (s && s.length === 1 ? chars.indexOf(s) : 0)
+    return digits.length === 1
+      ? n(digits[0])
+      : digits.length === 2
+        ? (digits[0] ? n(digits[0]) : 1) * 10 + n(digits[1])
+        : 0
+  }
+  function relativeWeekday(text, origin) {
+    const m = text.match(/(本|这|下下|下)(?:周|星期|礼拜)([一二三四五六日天])/)
+    if (!m) return null
+    const relative = (new Date(origin + 'T00:00:00Z').getUTCDay() + 6) % 7
+    const offset = m[1] === '下下' ? 14 : m[1] === '下' ? 7 : 0
+    return add(origin, offset + '一二三四五六日'.indexOf(m[2].replace('天', '日')) - relative)
+  }
+  // Date hints refer to the day the student wrote them. A busy interval is
+  // allowed to constrain a plan but never to become its requested duration.
+  const dateToken = String.raw`(?:今天|明天|后天|大后天|(?:本|这|下下|下)?(?:周|星期|礼拜)[一二三四五六日天]|(?:\d{4}[-年/.])?\d{1,2}[-月/.]\d{1,2}(?:日|号)?)`
+  const singleDay = new RegExp(
+    '(?:只|仅)(?:需要|想|要|给我)?(?:规划|安排|排课|排|学|复习|做)?(?:在)?(' +
+      dateToken +
+      ')(?!开始|起|之后|以后|之前|前|到|至|及|和|跟|、|与|或|[0-9])',
+  )
+  const dateRange = new RegExp(
+    '(' +
+      dateToken +
+      ')(?:起|开始)?(?:学习|复习|排课)?[,]?(?:直到|到|至|[~—–-])(' +
+      dateToken +
+      '|\\d{1,2}[日号])',
+    'g',
+  )
+  const starts = new RegExp(
+    '(' + dateToken + ')(?:开始|起)(?:学习|复习|备考|排课|上课|安排|学|新课|做题|备战|规划|[,。]|$)',
+  )
+  const notPeriod =
+    /(?:没空|有课|出差|占用|没时间|不学|不排|不上|不复习|休息|请假|放假|考试周|只在|只能|只允许|有空|可以学|不方便|不安排|不想学)/
+  function parseDay(token, anchor, base = anchor) {
+    const relative = ['今天', '明天', '后天', '大后天'].indexOf(token)
+    if (relative >= 0) return add(anchor, relative)
+    if (/^(?:周|星期|礼拜)/.test(token)) {
+      const date = relativeWeekday('本' + token, base)
+      return date < base ? add(date, 7) : date
+    }
+    if (/周|星期|礼拜/.test(token)) return relativeWeekday(token, anchor)
+    const d = token.match(/^(?:(\d{4})[-年/.])?(?:(\d{1,2})[-月/.])?(\d{1,2})(?:日|号)?$/)
+    if (!d) return
+    let y = +(d[1] || base.slice(0, 4)),
+      m = +(d[2] || base.slice(5, 7))
+    if (!d[1] && m < Number(base.slice(5, 7))) y++
+    const date = y + '-' + String(m).padStart(2, '0') + '-' + d[3].padStart(2, '0')
+    return strategy().dayOK(date) ? date : undefined
+  }
+  function dateIntent(p, today) {
+    for (const [field, anchor] of [
+      ['courses', 'courseOn'],
+      ['preferences', 'preferredOn'],
+      ['schedule', 'anchor'],
+    ]) {
+      const text = (p[field] || '').normalize('NFKC').replace(/\s/g, '')
+      const origin = strategy().dayOK(p[anchor]) ? p[anchor] : today
+      for (const m of text.matchAll(dateRange)) {
+        const prefix = text
+          .slice(0, m.index)
+          .split(/[。;,!？]/)
+          .at(-1)
+        const tail = text.slice(m.index + m[0].length).split(/[。;,!？]/)[0]
+        if (notPeriod.test(prefix + tail) || /^\d{1,2}[:点时]/.test(tail)) continue
+        const recurring = /^(?:周|星期|礼拜)/.test(m[1])
+        if (recurring && !/从$/.test(prefix) && !/为止|结束|截止|学完|计划|排课/.test(tail)) continue
+        if (
+          !/从$|排在$|安排在$|课程表$|时间$/.test(prefix) &&
+          !/结束|复习|排课|安排|学习|规划|备考|冲刺|学完|为止|计划/.test(tail) &&
+          field !== 'courses'
+        )
+          continue
+        const start = parseDay(m[1], origin)
+        if (!start) continue
+        const last = parseDay(m[2], origin, start)
+        if (!last || last < start || last < today) continue
+        const end = /^(?:前|之前|考试|期末考)/.test(tail) && !/含当天/.test(tail) ? add(last, -1) : last
+        if (end >= today) return { start: start < today ? today : start, end }
+      }
+      for (const clause of text.split(/[。;,!？]/)) {
+        if (notPeriod.test(clause)) continue
+        const one = clause.match(singleDay)
+        const when = one || clause.match(starts)
+        if (!when) continue
+        const start = parseDay(when[1], origin)
+        if (start >= today) return { start, ...(one ? { end: start } : {}) }
+      }
+    }
+    return {}
+  }
+  function startDate(p, today) {
+    return dateIntent(p, today).start || today
+  }
+  function horizon(p, start, override, today = start) {
+    const text = [p.courses, p.preferences, p.schedule].filter(Boolean).join('\n').normalize('NFKC')
+    let size = 7,
+      reason = '默认一周',
+      found = false
+    const choose = (n, s) => {
+      if (Number.isSafeInteger(n) && n >= 1) {
+        size = n
+        reason = s
+        found = true
+      }
+    }
+    const intent = dateIntent(p, today)
+    if (intent.end && intent.end >= start) choose(span(start, intent.end), '按指定日期')
+    for (const part of text.split(/[。；;，,\n！？]/)) {
+      if (found) break
+      const clause = part.replace(/\s/g, '')
+      if (
+        /(?:只|仅)(?:规划|安排|排|要|学|复习|做)?(?:今天|当天|这一天|一天)(?![后内])/.test(clause) ||
+        /^(?:帮我|请)?(?:规划|安排|排)(?:一下)?今天(?:的)?(?:课表|计划|学习|课程)?$/.test(clause)
+      ) {
+        choose(1, '只排一天')
+        break
+      }
+      const re = /(\d{1,3}|[一二两三四五六七八九十]{1,3})(天|日|个?星期|周|个?月)/g
+      for (const m of clause.matchAll(re)) {
+        const left = clause.slice(0, m.index),
+          right = clause.slice(m.index + m[0].length)
+        if (
+          /(?:每周|每星期|每个月|每月|一周学|每周学|休息|隔|第|请假|上课|周|星期|周末|倒数|已经学了|还有课|过去)$/.test(
+            left,
+          ) ||
+          /^(?:休息|有课|不学|没有空|有空|无课|一次|一练|一休|的课表|上课|不上课|前学过)/.test(right)
+        )
+          continue
+        if (m[2] === '日' && /(?:月|[-/.])$/.test(left)) continue
+        if (!(
+          /(?:接下来|未来|一共|计划|规划|安排|用|排|定制|为期|共|还有|限时|连续|需要|剩下|剩|只要|给我|总共|排课|学习|冲刺|复习|倒计时|再过)$/.test(
+            left,
+          ) ||
+          /^(?:之?内|完成|学完|搞定|备考|复习|学会|掌握|的?计划|的?课程|的?学习|冲刺|时间|后(?:就要|要)?考试)/.test(
+            right,
+          ) ||
+          (!left && !right)
+        ))
+          continue
+        const mult = /周|星期/.test(m[2]) ? 7 : /月/.test(m[2]) ? 30 : 1
+        choose(count(m[1]) * mult, '按你的目标')
+      }
+      if (found) break
+      if (notPeriod.test(clause)) continue
+      const origin = (p.courses || '').normalize('NFKC').replace(/\s/g, '').includes(clause)
+        ? p.courseOn
+        : p.preferredOn
+      const weekday = relativeWeekday(clause, strategy().dayOK(origin) ? origin : start)
+      if (weekday && /考试|期末考|之前|前完成|考完|学完|截止|考研|测验|安排到|排到|考核/.test(clause)) {
+        const exclude = /考试|考核|考研|测验|期末考|之前|前完成/.test(clause) && !/含当天|考后/.test(clause)
+        choose(
+          Math.max(1, span(start, weekday) - (exclude ? 1 : 0)),
+          exclude ? '排到截止日前一天' : '按截止日期',
+        )
+        break
+      }
+      const d = clause.match(/(?<![\d:])(?:(\d{4})[-年/.])?(\d{1,2})[-月/.](\d{1,2})(?:日|号)?(?![\d:])/)
+      if (d && /截止|考|结束|学完|之前|为止|前完成|排到|安排到/.test(clause)) {
+        const build = (y) => y + '-' + d[2].padStart(2, '0') + '-' + d[3].padStart(2, '0')
+        let end = build(d[1] || start.slice(0, 4))
+        if (!d[1] && end < start && Number(d[2]) < Number(start.slice(5, 7)))
+          end = build(Number(start.slice(0, 4)) + 1)
+        if (strategy().dayOK(end)) {
+          const exclude =
+            /^(?:之前|前|就?考试|期末考)/.test(clause.slice(d.index + d[0].length)) && !/含当天/.test(clause)
+          const n = span(start, end) - (exclude ? 1 : 0)
+          if (n > 0 && n <= 90) choose(n, exclude ? '排到截止日前一天' : '按截止日期')
+        }
+      }
+      if (found) break
+    }
+    if (Number.isInteger(override) && override > 0) choose(override, '已调整天数')
+    const days = Math.min(size, 90)
+    if (size > days) reason = '先排前 90 天'
+    return { start, end: add(start, days - 1), days, reason }
+  }
+  function dates(period) {
+    if (
+      !strategy().dayOK(period.start) ||
+      !strategy().dayOK(period.end) ||
+      span(period.start, period.end) < 1 ||
+      span(period.start, period.end) > 90
+    )
+      throw Error('请选择 1 到 90 天的连续日期。')
+    return Array.from({ length: span(period.start, period.end) }, (_, i) => add(period.start, i))
+  }
+  function candidate(source) {
+    return {
+      ...source,
+      days: [...source.days],
+      history: [...source.history],
+      catalogs: [...source.catalogs],
+      adjustments: { ...source.adjustments },
+      adjustmentDates: { ...source.adjustmentDates },
+    }
+  }
+  function context(days) {
+    return days.map((d) => ({
+      date: d.date,
+      slots: d.slots.map((s) => ({
+        course: clean(s.course),
+        chapter: clean(s.chapter),
+        title: clean(s.title).slice(0, 180),
+        ...(s.feedback?.percent != null ? { percent: s.feedback.percent } : {}),
+        ...(s.feedback?.remaining ? { remaining: clean(s.feedback.remaining).slice(0, 250) } : {}),
+      })),
+    }))
+  }
+  function build(jobs, period, catalog, earlier = [], old = []) {
+    const f = jobs[0].payload
+    const { anchor, preferredOn, courseOn } = jobs[0].profile
+    const origin = JSON.stringify({
+      作息: anchor || f.today,
+      偏好: preferredOn || f.today,
+      课程: courseOn || f.today,
+    })
+    const catalogInfo = catalog.courses.map((c) => ({
+      name: clean(c.name),
+      aim: clean(c.aim).slice(0, 1200),
+      chapters: c.chapters.map((ch) => ({
+        title: clean(ch.title),
+        goal: clean([ch.goal, ch.summary, (ch.topics || []).join('、')].filter(Boolean).join(' · ')).slice(
+          0,
+          360,
+        ),
+      })),
+    }))
+    const body = {
+      kind: 'program',
+      model: f.model,
+      period: { start: period.start, end: period.end, lastStudyDate: period.lastStudyDate || period.end },
+      today: f.today,
+      courses: f.courses,
+      schedule: f.schedule,
+      preferences: f.preferences,
+      origin,
+      images: f.images,
+      sources: f.sources,
+      catalog: catalogInfo,
+      feedback: jobs[0].context || '',
+      continuity: JSON.stringify({ 此前安排: context(earlier.slice(-12)), 本轮待调整: context(old) }).slice(
+        0,
+        59000,
+      ),
+      dates: jobs.map(({ payload, limits, fixed, capacity, pending, adjustedOn }) => ({
+        date: payload.date,
+        after: payload.after,
+        adjust: payload.adjust ? adjustedOn + ' 填写：' + payload.adjust : '',
+        pending: JSON.stringify(
+          pending.map((p, i) => ({
+            id: 'U' + (i + 1),
+            date: p.date,
+            course: clean(p.course),
+            chapter: clean(p.chapter),
+            remaining: clean(p.remaining || p.title).slice(0, 300),
+            percent: p.percent,
+          })),
+        ),
+        fixed,
+        reason: capacity.reason,
+        available: capacity.available,
+        blocked: limits.blocked,
+        minSession: limits.minSession,
+        maxSession: limits.maxSession,
+        minBreak: limits.minBreak,
+        maxDaily: limits.maxDaily,
+        maxSessions: limits.maxSessions ?? null,
+      })),
+    }
+    return body
+  }
+  function courseList(catalog, proposed) {
+    const names = new Set(catalog.courses.map((c) => c.name))
+    return [...catalog.courses, ...proposed.filter((c) => !names.has(c.name))]
+  }
+  function stage(source, jobs, program, catalog, period, metadata) {
+    const S = strategy(),
+      book = candidate(source)
+    const courses = courseList(catalog, program.courses),
+      archiveId = crypto.randomUUID()
+    const updates = [],
+      linked = new Set()
+    for (const job of jobs) {
+      const date = job.payload.date
+      const plan = program.days.find((d) => d.date === date)
+      if (!plan) throw Error('云端没有完整返回指定日期，原课表保持不变。')
+      const update = S.resolve(
+        book,
+        { ...job, program: true, archiveId, reuse: { courses, sources: catalog.sources } },
+        { plan, metadata: updates.length ? undefined : metadata },
+        job.payload.after,
+      )
+      update.edition = 2
+      update.coverage = catalog.coverage
+      update.periodEnd = jobs.at(-1).payload.date
+      const d = update.day
+      for (const t of d.slots) {
+        if (t.catalog !== archiveId || !t.carryFrom) continue
+        if (linked.has(t.carryFrom)) delete t.carryFrom
+        else linked.add(t.carryFrom)
+      }
+      d.period = { start: period.start, end: period.end }
+      if (!updates.length) d.warnings.push(...(catalog.warnings || []).slice(0, 24))
+      updates.push(d)
+      S.commit(book, update)
+    }
+    book.last = period.start
+    return { book, days: updates }
+  }
+  function assessment(result, jobs, catalog, period, earlier = []) {
+    const days = result.days,
+      issues = [],
+      observed = new Set(),
+      all = [...earlier, ...days],
+      subjects = new Set()
+    let loss = 0
+    const note = (points, issue) => {
+      loss += points
+      issues.push(issue)
+    }
+    let sessions = 0,
+      unused = 0
+    for (const d of all) {
+      for (const slot of d.slots) {
+        subjects.add(slot.course)
+        for (const title of [slot.chapter, ...(slot.related || [])]) observed.add(slot.course + '\0' + title)
+      }
+    }
+    for (const [i, d] of days.entries()) {
+      const job = jobs[i],
+        tasks = d.slots.filter((s) => s.catalog === d.catalog)
+      const minimum = job.limits.minSession || Math.min(30, job.limits.maxSession || 30)
+      const offered = strategy()
+        .continuous(d.available)
+        .filter((x) => length(x) >= minimum)
+      const room = offered.reduce((n, x) => n + length(x), 0)
+      const budget = Math.min(
+        job.capacity.left ?? 1440,
+        room,
+        (job.capacity.leftSessions ?? 1440) * (job.limits.maxSession ?? 1440),
+      )
+      sessions += tasks.length
+      if (d.unscheduled.length)
+        note(
+          4 * d.unscheduled.length,
+          d.date +
+            ' 有课时不符合时间要求，请改排。' +
+            d.unscheduled
+              .map((t) => t.issue)
+              .join('、')
+              .slice(0, 500),
+        )
+      if (!tasks.length && !job.capacity.reason && budget >= minimum) {
+        note(10, d.date + ' 存在可用时段却没有新课，请核对休息与学习意愿。')
+      }
+      const daytime = offered.filter(
+        (r) => r.start < '18:00' && minute(r.start) + minimum <= Math.min(1080, minute(r.end)),
+      )
+      if (
+        daytime.length &&
+        budget >= 120 &&
+        tasks.length > 0 &&
+        !tasks.some((t) => t.start < '18:00') &&
+        !/(?:只|仅|偏好|更想|优先)(?:在)?(?:晚上|晚间|夜间)/.test(
+          job.payload.preferences + job.payload.adjust,
+        )
+      ) {
+        note(6, d.date + ' 白天有充足可用时间，却只有晚课。请结合所有可用时段重新分配。')
+      }
+      const use = tasks.reduce((v, s) => v + length(s), 0)
+      const goal = job.payload.courses + ' ' + job.payload.preferences
+      if (
+        use &&
+        tasks.length < (job.capacity.leftSessions ?? 1440) &&
+        budget >= 240 &&
+        use < Math.min(100, budget * 0.2) &&
+        /学完|备考|期末|冲刺|充分利用|多排|尽量安排/.test(goal) &&
+        !/轻松|少排|只学|只排|别排太多|适应|放松|疲惫|不舒服|休息日/.test(
+          goal + job.payload.adjust + d.explanation,
+        )
+      )
+        note(
+          5,
+          d.date +
+            ' 有 ' +
+            budget +
+            ' 分钟空档却只安排了 ' +
+            use +
+            ' 分钟。请按目标分配足够的教学和练习，有意少排请给出依据。',
+        )
+      unused += Math.max(0, budget - use)
+    }
+    const missing = []
+    for (const c of catalog.courses) {
+      if (!subjects.has(c.name)) missing.push(c.name)
+      else
+        for (const ch of c.chapters)
+          if (!observed.has(c.name + '\0' + ch.title)) missing.push(c.name + ' · ' + ch.title)
+    }
+    const goal = jobs[0].payload.courses + ' ' + jobs[0].payload.preferences
+    const due = days.at(-1).date >= (period.lastStudyDate || period.end)
+    const needsAll =
+      due &&
+      missing.length > 0 &&
+      /学完|全部|全科|学期|整[个门本]|所有|完整|全书|全章|全覆盖|都复习/.test(goal) &&
+      !/(?:只|仅)(?:想|要)?(?:学|复习|看|做)/.test(goal)
+    if (needsAll) {
+      if (sessions || unused >= 20)
+        note(
+          Math.min(12, missing.length * 2),
+          '需学完的资料仍有 ' +
+            missing.length +
+            ' 项未安排。请核实并补入相应课程编号，允许同科跨章综合。' +
+            missing.slice(0, 40).join('、'),
+        )
+    }
+    return { loss, issues, missing, sessions, needsAll }
+  }
+  async function arrange({ book, period, catalog, jobFor, invoke, signal, onProgress, refresh }) {
+    let source = candidate(book)
+    const all = dates(period),
+      earlier = [],
+      reports = [],
+      batches = []
+    // If the final batch is entirely occupied, don't wait for an impossible
+    // last day to ask the planner to cover the remaining chapters.
+    if (all.length > 7) {
+      for (let i = all.length - 1; i >= 0; i--) {
+        signal?.throwIfAborted()
+        const job = await jobFor(all[i], source)
+        if (!job.capacity.reason) {
+          period = { ...period, lastStudyDate: all[i] }
+          break
+        }
+      }
+    }
+    const run = async (keys, split = true) => {
+      signal?.throwIfAborted()
+      let jobs = []
+      for (const date of keys) jobs.push(await jobFor(date, source))
+      const old = source.days.filter((d) => keys.includes(d.date))
+      const request = build(jobs, period, catalog, earlier, old)
+      const title = keys[0] + (keys.length > 1 ? ' 至 ' + keys.at(-1) : '')
+      const propose = async (body, repair = false) => {
+        signal?.throwIfAborted()
+        onProgress?.((repair ? '核对未覆盖的课时 · ' : '编排课程 · ') + title)
+        const basis = jobs.map((job) => ({
+          pending: structuredClone(job.pending),
+          feedbackBasis: structuredClone(job.feedbackBasis),
+          adjust: job.payload.adjust,
+        }))
+        const ev = await invoke(body)
+        signal?.throwIfAborted()
+        if (refresh) {
+          for (let i = 0; i < jobs.length; i++) {
+            const job = jobs[i]
+            if (refresh(job)) jobs[i] = await jobFor(job.payload.date, source)
+          }
+        }
+        const actual = jobs.map((job, i) => ({
+          ...job,
+          pending: basis[i].pending,
+          feedbackBasis: basis[i].feedbackBasis,
+        }))
+        const result = stage(source, actual, ev.program, catalog, period, ev.metadata)
+        const review = assessment(result, jobs, catalog, period, earlier)
+        return {
+          result,
+          review,
+          program: ev.program,
+          metadata: ev.metadata,
+          inputs: jobs.map((job, i) => ({ ...basis[i], after: job.payload.after })),
+        }
+      }
+      let attempt
+      try {
+        attempt = await propose(request)
+      } catch (e) {
+        if (e.code !== 'program_incomplete' || !split || signal?.aborted) throw e
+        if (keys.length === 1)
+          attempt = await propose({ ...request, correction: e.message + '。按协议完整返回本日课表。' }, true)
+        else {
+          const mid = Math.ceil(keys.length / 2)
+          await run(keys.slice(0, mid), false)
+          await run(keys.slice(mid), false)
+          return
+        }
+      }
+      if (attempt.review.loss > 0) {
+        const correction = JSON.stringify({
+          问题: attempt.review.issues,
+          已排: context(attempt.result.days),
+        }).slice(0, 78000)
+        try {
+          const revised = await propose({ ...build(jobs, period, catalog, earlier, old), correction }, true)
+          if (
+            revised.review.loss < attempt.review.loss ||
+            (revised.review.loss === attempt.review.loss && revised.review.sessions > attempt.review.sessions)
+          )
+            attempt = revised
+        } catch (e) {
+          if (signal?.aborted || e.code !== 'program_incomplete') throw e
+          attempt.result.days[0].warnings.push('补排结果不完整，已保留核对过的安排。')
+        }
+      }
+      const { result, review } = attempt
+      batches.push({
+        keys,
+        program: attempt.program,
+        metadata: attempt.metadata,
+        inputs: attempt.inputs,
+        review,
+      })
+      source = result.book
+      earlier.push(...result.days)
+      reports.push(review)
+    }
+    for (let i = 0; i < all.length; i += 7) await run(all.slice(i, i + 7))
+    function coverageWarnings(days) {
+      const report = reports.at(-1)
+      if (!report?.needsAll || !days.length) return
+      const message =
+        '还有 ' +
+        report.missing.length +
+        ' 个目录项目没有单独对应课时。' +
+        report.missing.slice(0, 5).join('、')
+      days[0].warnings.push(message)
+    }
+    coverageWarnings(earlier)
+    signal?.throwIfAborted()
+    // Long cloud calls may span the start of a class. Re-check the entire
+    // course against the live record before committing, without another call.
+    async function synchronize(latest) {
+      let current = candidate(latest)
+      const applied = []
+      for (const batch of batches) {
+        const jobs = []
+        for (const [i, key] of batch.keys.entries()) {
+          const job = await jobFor(key, current),
+            old = batch.inputs[i]
+          if (old.adjust !== job.payload.adjust) throw Error('这一天的调整说明已更新，未覆盖旧安排。')
+          // U1... refer to the exact input sent to the model. New feedback can
+          // change this order, so never resolve a code against a different list.
+          job.pending = old.pending
+          job.feedbackBasis = old.feedbackBasis
+          jobs.push(job)
+        }
+        const staged = stage(current, jobs, batch.program, catalog, period, batch.metadata)
+        current = staged.book
+        applied.push(...staged.days)
+      }
+      if (applied.length)
+        applied[0].warnings.push('保存前已按最新时间和本机记录复核，保留新增的学习记录和固定课时。')
+      coverageWarnings(applied)
+      return { book: current, days: applied, reports }
+    }
+    return { book: source, days: earlier, reports, synchronize, asOf: batches[0]?.inputs[0]?.after }
+  }
+  const api = Object.freeze({ horizon, startDate, dates, span, candidate, build, stage, assessment, arrange })
+  if (node) module.exports = api
+  root.Program = api
+})(globalThis)
+
+;
+/* catalog-flow.js */
+// Versioned, local checkpoints hold validated findings only. The source snapshot
+// remains page-addressable and no raster survives past its request.
+;((root) => {
+  'use strict'
+  const list = (value) => (Array.isArray(value) ? value : [])
+  const distinct = (a) => [...new Set(a)]
+  const stamp = (value) =>
+    String(value || '')
+      .normalize('NFKC')
+      .trim()
+      .replace(/[\s:：、，,·]/g, '')
+      .toLowerCase()
+  const conditionStamp = (value) =>
+    String(value || '')
+      .trim()
+      .replace(/[\s。；;,，]/g, '')
+  const conditionHead = (value) =>
+    String(value || '')
+      .split(/[。；;，,]/, 1)[0]
+      .trim()
+      .replace(/^(?:本式|本公式|该式|公式)?(?:适用于|仅适用于|当|要求|在|对于)/, '')
+      .replace(/(?:条件|情形|情况|成立|下|时|中)+$/, '')
+      .replace(/\s/g, '')
+  const unspecified = (value) =>
+    /(?:未|没有|未曾|无)(?:再|给出|另列|另行|另外|注明|说明|明确|列出|标明|指明|提及|其他|更多|额外|具体|适用|附加|的){0,8}条件/.test(
+      value,
+    )
+  const unknown = (s) => !s || unspecified(s.split(/[。；;，,]/, 1)[0])
+  // For a single occurrence per reading, the same chapter, source page and
+  // exact formula are already established. Use a related name as one more
+  // check, preserving numeric domains and explicit differences in assumptions.
+  function repeatedReading(a, b, left, right) {
+    if (!left || !right) return false
+    if (left !== right) {
+      const brief = left.length <= right.length ? left : right,
+        long = brief === left ? right : left
+      if (brief.length < 3) return false
+      const pairs = new Set(Array.from(brief.slice(1), (_, i) => brief.slice(i, i + 2)))
+      const overlap = [...pairs].filter((pair) => long.includes(pair))
+      if (overlap.length < Math.max(2, Math.ceil(pairs.size * 0.6))) return false
+    }
+    const compact = (s) => s.replace(/[\s$_{}]/g, '')
+    const rest = (f) => compact(f.conditions).replaceAll(compact(f.latex), '')
+    const x = rest(a),
+      y = rest(b)
+    if (
+      /[<>≤≥≠∈]|\\(?:le|ge|ne|in)\b|非均匀|非线性|非稳态|不适用|除外|相反|反向|负向|反相|小于|大于|等于|低于|高于|无限大|不等于|不成立/.test(
+        x + y,
+      )
+    )
+      return false
+    const terms = (s) => s.match(/[a-zA-Zα-ωΑ-Ω0-9()[\]]{1,30}=[^\u3400-\u9fff，,；;。]{1,80}/g) || []
+    const A = terms(x),
+      B = terms(y)
+    // Extra information may extend, but not contradict, known assignments.
+    if (A.length || B.length) {
+      if (!A.length || !B.length) return false
+      if (!A.every((term) => B.includes(term)) && !B.every((term) => A.includes(term))) return false
+    }
+    return true
+  }
+  function sameFormula(a, b, repeated = false) {
+    const samePage = b.refs.some((id) => a.refs.includes(id))
+    const name = (s) => stamp(s).replace(/(?:关系式|表达式|公式|关系|定义式|定律)$/, '')
+    const left = name(a.name),
+      right = name(b.name)
+    const sameName = !left || !right || left === right || (a.meaning && a.meaning === b.meaning)
+    if (!sameName && !samePage) return false
+    if (!a.conditions || !b.conditions || conditionStamp(a.conditions) === conditionStamp(b.conditions))
+      return !!(sameName || (a.conditions && b.conditions))
+    if (!samePage) return false
+    if (repeated && repeatedReading(a, b, left, right)) return true
+    const x = conditionHead(a.conditions),
+      y = conditionHead(b.conditions)
+    if (!x || !y) return false
+    // Equivalent restatements of one source often expand a short condition
+    // into a definition. Distinct constraints, signs or units remain separate.
+    const relation = /[<>=≤≥≠]|\\(?:le|ge|ne)/
+    if (relation.test(a.conditions) && relation.test(b.conditions)) return false
+    // Where the first reading said no condition was given, a second reading
+    // can legitimately spell it out. Both still point at the same printed line.
+    if (unknown(a.conditions) || unknown(b.conditions)) return true
+    if (x === y) return true
+    if (!sameName || Math.min(x.length, y.length) < 3) return false
+    return x.startsWith(y) || y.startsWith(x)
+  }
+  const formulaStamp = (value) =>
+    String(value || '')
+      .trim()
+      .replace(/\\(?:left|right|displaystyle|textstyle)\b/g, '')
+      .replace(/\\[,;!]/g, '')
+      .replace(/([_^])\{\s*([a-zA-Z0-9])\s*\}/g, '$1$2')
+      .replace(/\\[a-zA-Z]+(?=\s+[a-zA-Z])/g, '$&\u0001')
+      .replace(/\s+/g, '')
+  const richer = (a, b) => ((a || '').length >= (b || '').length ? a : b)
+  const combine = (a, b, max) => {
+    if (!a || b.includes(a)) return b
+    if (!b || a.includes(b)) return a
+    if (a.length + b.length + 1 > max) return a
+    return a + '\n' + b
+  }
+  const capacity = () => {
+    throw Error(
+      '课程资料超过当前上限（50 门课、每课 1000 章或 6000 条公式），请按学科分批整理。已保留原目录。',
+    )
+  }
+  function number(value) {
+    if (/^\d+$/.test(value)) return +value
+    const chars = '零一二三四五六七八九'
+    let sum = 0,
+      digit = 0
+    for (const c of value) {
+      if (c === '十' || c === '百') {
+        sum += (digit || 1) * (c === '十' ? 10 : 100)
+        digit = 0
+      } else {
+        digit = chars.indexOf(c)
+        if (digit < 0) return value
+      }
+    }
+    return sum + digit
+  }
+  const chapterStamp = (value) =>
+    stamp(value).replace(/^第([0-9零一二三四五六七八九十百]+)(章|讲|节)/, (_, n, s) => '第' + number(n) + s)
+
+  // Index by discipline before chapter or expression. A page may legitimately
+  // support more than one chapter, but a formula cannot cross courses.
+  function builder() {
+    const rows = [],
+      index = new Map()
+    const warnings = new Set()
+    function insert(courses, revisiting = false) {
+      for (const course of courses) {
+        const key = stamp(course.name)
+        if (!key) continue
+        let item = index.get(key)
+        if (!item) {
+          if (rows.length >= 50) capacity()
+          const row = { ...course, chapters: [], formulas: [] }
+          item = { row, chapters: new Map(), formulas: new Map() }
+          rows.push(row)
+          index.set(key, item)
+        }
+        const c = item.row
+        c.aim = richer(c.aim, course.aim)
+        c.description = combine(c.description, course.description, 5000)
+        for (const ch of course.chapters) {
+          const id = chapterStamp(ch.title)
+          const chapter = item.chapters.get(id)
+          if (!chapter) {
+            if (c.chapters.length >= 1000) capacity()
+            const fresh = { ...ch, refs: [...ch.refs], topics: [...ch.topics] }
+            item.chapters.set(id, fresh)
+            c.chapters.push(fresh)
+          } else {
+            chapter.refs = distinct([...chapter.refs, ...ch.refs])
+            chapter.summary = combine(chapter.summary, ch.summary, 5000)
+            chapter.goal = combine(chapter.goal, ch.goal, 2000)
+            const topics = distinct([...chapter.topics, ...ch.topics])
+            if (topics.length > 64)
+              warnings.add(c.name + ' · ' + chapter.title + ' 的知识点超过 64 项，其余仍可在原文查看。')
+            chapter.topics = topics.slice(0, 64)
+          }
+        }
+        const frequencies = new Map()
+        if (revisiting)
+          for (const f of course.formulas) {
+            const key = chapterStamp(f.chapter) + '\0' + formulaStamp(f.latex)
+            frequencies.set(key, (frequencies.get(key) || 0) + 1)
+          }
+        for (const f of course.formulas) {
+          if (!f.latex) continue
+          const ch = item.chapters.get(chapterStamp(f.chapter))
+          const chapter = ch?.title || ''
+          const id = chapter + '\u0000' + formulaStamp(f.latex)
+          const candidates = item.formulas.get(id) || []
+          // Keep physically distinct cases separate when their conditions differ.
+          const once =
+            revisiting &&
+            candidates.length === 1 &&
+            frequencies.get(chapterStamp(f.chapter) + '\0' + formulaStamp(f.latex)) === 1
+          const old = candidates.find((entry) => sameFormula(entry, f, once))
+          if (old) {
+            old.name = old.name || f.name
+            old.meaning = richer(old.meaning, f.meaning)
+            old.conditions =
+              unknown(old.conditions) !== unknown(f.conditions)
+                ? unknown(old.conditions)
+                  ? f.conditions
+                  : old.conditions
+                : richer(old.conditions, f.conditions)
+            old.refs = distinct([...old.refs, ...f.refs])
+          } else {
+            if (c.formulas.length >= 6000) capacity()
+            const fresh = { ...f, chapter, refs: [...f.refs] }
+            candidates.push(fresh)
+            item.formulas.set(id, candidates)
+            c.formulas.push(fresh)
+          }
+        }
+      }
+    }
+    // Uploaded chapters need not have been selected in numerical order.
+    function finish() {
+      for (const c of rows) {
+        const chapterOrder = c.chapters.map((ch) => /^第(\d+)章/.exec(chapterStamp(ch.title)))
+        if (chapterOrder.length > 1 && chapterOrder.every(Boolean)) {
+          const order = new Map(c.chapters.map((ch, i) => [ch, +chapterOrder[i][1]]))
+          c.chapters.sort((a, b) => order.get(a) - order.get(b))
+        }
+        const order = new Map(c.chapters.map((ch, i) => [ch.title, i]))
+        c.formulas.sort((a, b) => (order.get(a.chapter) ?? Infinity) - (order.get(b.chapter) ?? Infinity))
+      }
+      return rows
+    }
+    return { rows, insert, finish, warnings }
+  }
+  function merge(courses, sources) {
+    const book = builder()
+    for (const course of list(courses)) {
+      if (list(course?.chapters).length > 1000 || list(course?.formulas).length > 6000) capacity()
+      book.insert(root.Atlas.normalize([course], sources))
+    }
+    return book.finish()
+  }
+
+  // Count distinct relation-bearing lines, not every '=' in an aligned chain.
+  // These are hints for sizing and review only, never formulas in the handbook.
+  function clues(text) {
+    const lines = new Set()
+    for (const l of text.split('\n')) {
+      if (/[=≡≈≃∝∇∬∮∑∏]|\\(?:frac|int|sum|prod|nabla|equiv|approx)\b/.test(l) && /[a-zA-Z0-9α-ωΑ-Ω]/.test(l))
+        lines.add(l.replace(/\s/g, '').slice(0, 300))
+      if (lines.size >= 96) break
+    }
+    return lines.size
+  }
+  function cut(text, limit) {
+    if (text.length <= limit) return text.length
+    const breakAt = Math.max(text.lastIndexOf('\n', limit - 1), text.lastIndexOf('。', limit - 1))
+    if (breakAt >= limit * 0.55) return breakAt + 1
+    return /[\ud800-\udbff]/.test(text[limit - 1]) ? limit - 1 : limit
+  }
+  function fragments(source, max) {
+    const result = []
+    let offset = 0
+    do {
+      const remaining = source.text.slice(offset)
+      let length = cut(remaining, max)
+      let part = remaining.slice(0, length)
+      while (length > 1900 && clues(part) > 55) {
+        length = cut(part, Math.floor(length / 2))
+        part = remaining.slice(0, length)
+      }
+      // A split must not produce an empty text-only request.
+      if (length < remaining.length && !remaining.slice(length).trim() && remaining.length <= 70000) {
+        length = remaining.length
+        part = remaining
+      }
+      const label =
+        offset || length < source.text.length
+          ? source.label.slice(0, 435) + ' · 第 ' + (offset + 1) + '–' + (offset + length) + ' 字'
+          : source.label
+      if (part.trim() || (source.image && !offset)) {
+        const row = { ...source, label, text: part }
+        if (offset) delete row.image
+        result.push(row)
+      }
+      offset += length
+    } while (offset < source.text.length)
+    return result
+  }
+  function split(sources, mode = 'index') {
+    const normal = mode === 'index'
+    const limit = normal ? 28500 : 14000,
+      maxImages = normal ? 8 : 4,
+      maxPages = normal ? 32 : 16
+    const result = []
+    const documents = new Map()
+    for (const s of sources) documents.set(s.sourceId, (documents.get(s.sourceId) || 0) + 1)
+    let batch = [],
+      size = 0,
+      photos = 0,
+      score = 0
+    function flush() {
+      if (batch.length) result.push(batch)
+      batch = []
+      size = photos = score = 0
+    }
+    for (const s of sources) {
+      for (const p of fragments(s, limit)) {
+        const density = clues(p.text)
+        const previous = batch.at(-1)
+        // Keep chapters from different books in separate requests. A sequence
+        // of individual page photos is treated like a scan of one document.
+        const nextDocument =
+          previous &&
+          previous.sourceId !== p.sourceId &&
+          (documents.get(previous.sourceId) > 1 ||
+            documents.get(p.sourceId) > 1 ||
+            previous.text.trim() ||
+            p.text.trim())
+        const boundary = /^\s*(?:第\s*[零一二三四五六七八九十百\d\s]{1,8}章|chapter\s+\d+)\s*/im.test(
+          p.text.slice(0, 380),
+        )
+        if (
+          nextDocument ||
+          batch.length >= maxPages ||
+          (p.image && photos >= maxImages) ||
+          size + p.text.length > limit ||
+          score + density > (normal ? 62 : 36) ||
+          (boundary && (size > 7500 || photos >= 4)) ||
+          (batch.length && batch.at(-1).id === p.id)
+        )
+          flush()
+        batch.push(p)
+        size += p.text.length
+        photos += Number(!!p.image)
+        score += density
+      }
+    }
+    flush()
+    return result
+  }
+  function tokens(pages) {
+    const weight = pages.reduce(
+      (n, p) => n + p.text.length * 0.35 + Number(!!p.image) * 2200 + clues(p.text) * 285,
+      0,
+    )
+    return Math.min(32768, Math.max(16384, Math.ceil((9500 + weight) / 1024) * 1024))
+  }
+  function estimate(sources) {
+    const batches = split(sources)
+    return {
+      batches: batches.length,
+      images: sources.filter((s) => s.image).length,
+      chars: sources.reduce((n, p) => n + p.text.length, 0),
+      maxTokens: batches.reduce((n, p) => n + tokens(p), 0),
+    }
+  }
+  function prior(rows, tail, pages) {
+    const adjacent =
+      tail &&
+      pages[0]?.sourceId === tail.sourceId &&
+      pages[0].page >= tail.page &&
+      pages[0].page <= tail.page + 1
+    const names = rows.map((c) => c.name)
+    return [
+      names.length ? '已识别课程名（其他学科另列）\n' + names.join('、') : '',
+      adjacent && tail.titles.length
+        ? '上批相邻资料中的章节，仅在本页内容相符时沿用\n' + tail.titles.slice(-4).join('\n')
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 12000)
+  }
+  // A paragraph can define several independent relations on one line.
+  // Track their left sides rather than accepting a raw equation count.
+  // These are review clues only, never a source for generated formulas.
+  function formulaGaps(text, equations) {
+    const candidates = new Map()
+    const lhs =
+      /(?<![a-zA-Z0-9_\\])((?:[A-Za-zα-ωΑ-Ω][a-z]?|\\[a-zA-Z]{2,15})(?:_?(?:\{[a-zA-Z0-9]{1,5}\}|[0-9₀-₉]{1,3})|_[a-zA-Z])?(?:\s*(?:\[[a-zA-Z0-9,+-]{1,14}\]|\([a-zA-Z0-9,+-]{1,14}\)))?)\s*=(?!=)(?=\s*([^，,。；;\n]{1,100}))/g
+    for (const match of text.matchAll(lhs)) {
+      const right = match[2].trim()
+      if (!right || !/[A-Za-zα-ωΑ-Ω∑∫∇]/.test(right)) continue
+      if (
+        /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?(?:\s*[A-Za-zΩμ°%]{1,8})?(?:\s|$|[\u3400-\u9fff])/.test(
+          right,
+        )
+      )
+        continue
+      const key = root.Atlas.searchKey(match[1])
+      if (key && !['if', 'eq', 'id'].includes(key)) candidates.set(key, match[1])
+      if (candidates.size >= 64) break
+    }
+    if (candidates.size < 3) return []
+    for (const equation of equations) {
+      const key = root.Atlas.searchKey(equation)
+      for (const [symbol] of candidates) if (key.startsWith(symbol + '=')) candidates.delete(symbol)
+    }
+    return [...candidates.values()]
+  }
+  function reasonToCheck(s, linked, equations, result, id, gaps, focus) {
+    if (list(result.review).includes(id)) return true
+    const dataOrCode = /\.(?:xlsx|csv|tsv|py|js|ts|jsonl?|m|v|vhdl|java|cpp|c|h|sh|log)(?:\s|$)/i.test(
+      s.label,
+    )
+    const markers = dataOrCode ? 0 : clues(s.text)
+    const formulaCount = equations.size
+    if (!linked) return !list(result.empty).includes(id) || markers > 0 || s.text.trim().length > 280
+    if (!focus && markers && !dataOrCode) {
+      const missing = formulaGaps(safe(s.text), equations)
+      if (missing.length) {
+        gaps.set(s, missing)
+        return true
+      }
+    }
+    if (!formulaCount && (markers || (s.image && !list(result.noFormula).includes(id)))) return true
+    return markers >= 8 && formulaCount < Math.floor(markers / 5)
+  }
+  // Convert local ids to the preserved source snapshot only after validating
+  // both source membership and the course/chapter requested for a supplement.
+  function remap(result, pages, focus, known, gaps) {
+    const local = pages.map((p, i) => ({ id: 'S' + (i + 1), page: p }))
+    const replace = new Map(local.map((p) => [p.id, p.page.id]))
+    const refs = (v) => v.map((id) => replace.get(id)).filter(Boolean)
+    const linked = new Set(),
+      courses = []
+    for (const page of pages) if (!known.has(page)) known.set(page, new Set())
+    const equations = new Map(local.map(({ page, id }) => [id, known.get(page)]))
+    if (!Array.isArray(result?.courses)) throw Error('没有收到可校验的课程整理结果。')
+    const rows = root.Atlas.normalize(result.courses, local)
+    for (const row of rows) {
+      if (focus && stamp(row.name) !== stamp(focus.course)) continue
+      const chapters = row.chapters.filter(
+        (ch) => ch.refs.length && (!focus || chapterStamp(ch.title) === chapterStamp(focus.chapter)),
+      )
+      if (!chapters.length) continue
+      const titles = new Set(chapters.map((ch) => ch.title))
+      const formulas = row.formulas.filter((f) => f.refs.length && titles.has(f.chapter))
+      for (const ch of chapters) for (const id of ch.refs) linked.add(id)
+      for (const f of formulas) for (const id of f.refs) equations.get(id).add(f.latex)
+      courses.push({
+        ...row,
+        ...(focus ? { name: focus.course } : {}),
+        chapters: chapters.map((ch) => ({ ...ch, title: focus?.chapter || ch.title, refs: refs(ch.refs) })),
+        formulas: formulas.map((f) => ({ ...f, chapter: focus?.chapter || f.chapter, refs: refs(f.refs) })),
+      })
+    }
+    const statuses = local.map(({ page, id }) => {
+      const check = reasonToCheck(page, linked.has(id), equations.get(id), result, id, gaps, focus)
+      return { page, status: check ? 'review' : linked.has(id) ? 'indexed' : 'no-content' }
+    })
+    return { courses, statuses }
+  }
+  async function digest(value) {
+    if (!root.crypto?.subtle) return null
+    const bytes = new TextEncoder().encode(JSON.stringify(value))
+    const buffer = await root.crypto.subtle.digest('SHA-256', bytes)
+    return Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, '0')).join('')
+  }
+  const safe = (value) =>
+    typeof Outbound !== 'undefined' ? Outbound.redact(String(value || '')) : String(value || '')
+  function divide(pages) {
+    if (pages.length > 1) {
+      const half = Math.ceil(pages.length / 2)
+      return [pages.slice(0, half), pages.slice(half)]
+    }
+    const [s] = pages
+    if (s.image) {
+      const [top, bottom] = s.band || [0, 1000]
+      if (bottom - top < 240) return []
+      const m = Math.floor((top + bottom) / 2),
+        overlap = Math.ceil((bottom - top) * 0.05)
+      const half = cut(s.text, Math.ceil(s.text.length / 2))
+      return [
+        [top, m + overlap],
+        [m - overlap, bottom],
+      ].map(([a, b], i) => [
+        {
+          ...s,
+          band: [a, b],
+          label: s.label.slice(0, 420) + ' · 原图从上至下 ' + a / 10 + '%–' + b / 10 + '%',
+          text: i ? s.text.slice(half) : s.text.slice(0, half),
+        },
+      ])
+    }
+    if (s.text.length < 450) return []
+    const a = fragments(s, Math.ceil(s.text.length / 2))
+    return a.length > 1 ? a.map((p) => [p]) : []
+  }
+
+  async function execute(options, input, focus = null) {
+    const { model, signal, invoke, onProgress, onCheckpoint, profile = {} } = options
+    const api = options.sourceAPI || Sources
+    const sources = list(input.sources).map((s) => ({ ...s }))
+    const sourceIds = new Set(sources.map((s) => s.id))
+    if (
+      sources.length > 9999 ||
+      sourceIds.size !== sources.length ||
+      sources.some((s) => !/^S[1-9]\d{0,3}$/.test(s.id) || s.role === 'schedule')
+    )
+      throw Error('课程原文编号重复、缺失或超过 9999 项。请重新整理资料。')
+    if (!sources.length) throw Error('请先选入课程资料。')
+    if (model === 'deepseek-v4-pro' && sources.some((s) => s.image))
+      throw Error(
+        '已选资料包含原图。请使用 DeepSeek Flash 读取图文，或在原文预览中取消附图后用 Pro 阅读文字。',
+      )
+    const warnings = new Set(list(input.warnings))
+    const book = builder(),
+      known = new WeakMap(),
+      gaps = new WeakMap(),
+      status = new Map(),
+      history = new Map()
+    const cache = { version: 1, parts: {} }
+    const saved =
+      options.cache?.version === 1 && options.cache.parts && typeof options.cache.parts === 'object'
+        ? options.cache.parts
+        : {}
+    const metadata = { model, usage: { input: 0, output: 0 }, cny: 0 }
+    let sent = 0,
+      cached = 0,
+      processed = 0,
+      tail = null,
+      total = 0
+    const parts = split(sources, focus ? 'enrich' : 'index')
+    total = parts.length
+    const report = (message) => onProgress?.(message)
+    const checkpoint = async (key, value) => {
+      if (!key) return
+      cache.parts[key] = value
+      if (onCheckpoint) {
+        // Retain successful later packets from an interrupted second pass
+        // until this run is complete. Old checkpoints never enter a request.
+        const written = await onCheckpoint({ version: 1, parts: { ...saved, ...cache.parts } })
+        if (written === true && Array.isArray(value.courses)) options.onRetained?.()
+      }
+    }
+    const fileHashes = new Map()
+    async function packet(pages, mode, depth = 0, fixedPrior) {
+      signal?.throwIfAborted()
+      const purpose = focus ? '补提公式' : mode === 'check' ? '复核原页' : '整理课程'
+      const sourceList = pages.map((p, i) => ({
+        id: 'S' + (i + 1),
+        label: safe(p.label),
+        text: safe(p.text),
+        ...(p.image ? { image: true } : {}),
+      }))
+      const request = {
+        kind: 'catalog',
+        mode,
+        model,
+        courses: safe(profile.courses),
+        preferences: safe(profile.preferences),
+        prior: fixedPrior ?? (focus ? '' : safe(prior(book.rows, tail, pages))),
+        ...(focus ? { focus } : {}),
+        sources: sourceList,
+        maxTokens: tokens(pages),
+      }
+      if (mode === 'check') {
+        const hints = pages.flatMap((page, i) =>
+          gaps.has(page) ? ['S' + (i + 1) + ' ' + gaps.get(page).slice(0, 20).join('、')] : [],
+        )
+        if (hints.length)
+          request.prior = safe(
+            '本批页内可能漏读的等式左端，仅作复核线索，务必核对正文，不可凭此补写公式。\n' +
+              hints.join('\n') +
+              '\n' +
+              request.prior,
+          ).slice(0, 12000)
+      }
+      report(
+        purpose +
+          ' · 第 ' +
+          (processed + 1) +
+          ' / ' +
+          total +
+          ' 批 · ' +
+          pages[0].label +
+          (pages.length > 1 ? ' 等 ' + pages.length + ' 页或片段' : ''),
+      )
+      const fingerprints = []
+      let cacheable = !!root.crypto?.subtle
+      for (const p of pages)
+        if (p.image && cacheable) {
+          if (!api.fingerprint) {
+            cacheable = false
+            break
+          }
+          if (!fileHashes.has(p.sourceId))
+            fileHashes.set(p.sourceId, await api.fingerprint(p.sourceId, signal))
+          fingerprints.push([fileHashes.get(p.sourceId), p.page, p.figure || 1, p.band || null])
+        }
+      const key = cacheable ? await digest(['atlas-v1', request, fingerprints]) : null
+      const previous = key && (cache.parts[key] || saved[key])
+      let catalog
+      if (previous && Array.isArray(previous.courses)) {
+        catalog = previous
+        cache.parts[key] = previous
+        cached++
+        if (saved[key] === previous) options.onRetained?.()
+      } else {
+        const recurse = async () => {
+          const smaller = divide(pages)
+          if (smaller.length < 2 || depth >= 6)
+            throw Error(
+              '该页内容过密，已无法继续拆分。请将 ' + pages[0].label + ' 拆成更小的图片或片段后继续。',
+            )
+          total += smaller.length - 1
+          await checkpoint(key, { split: true })
+          if (pages.length === 1) history.get(pages[0].id)?.delete(pages[0])
+          for (const part of smaller) await packet(part, mode, depth + 1, request.prior)
+        }
+        if (previous?.split === true) return recurse()
+        if (sourceList.some((s) => s.image)) request.images = await api.images(pages, signal)
+        else request.images = []
+        signal?.throwIfAborted()
+        let event
+        try {
+          sent++
+          event = await invoke(request)
+        } catch (e) {
+          if (e?.code === 'catalog_length' && !signal?.aborted) return recurse()
+          throw e
+        } finally {
+          delete request.images
+        }
+        catalog = event?.catalog
+        if (!Array.isArray(catalog?.courses)) throw Error('这批资料没有返回可用的课程目录。')
+        for (const k of ['input', 'output']) metadata.usage[k] += Number(event.metadata?.usage?.[k]) || 0
+        metadata.cny += Number(event.metadata?.cny) || 0
+        // Persist only the schema returned by finalCatalog, never request pixels,
+        // input material, event metadata, endpoint credentials or provider traces.
+        catalog = {
+          courses: catalog.courses,
+          warnings: list(catalog.warnings),
+          review: list(catalog.review),
+          empty: list(catalog.empty),
+          noFormula: list(catalog.noFormula),
+        }
+        await checkpoint(key, catalog)
+      }
+      signal?.throwIfAborted()
+      const mapped = remap(catalog, pages, focus, known, gaps)
+      book.insert(mapped.courses, mode === 'check')
+      for (const note of list(catalog.warnings))
+        if (typeof note === 'string' && note.trim()) warnings.add(note.slice(0, 700))
+      for (const item of mapped.statuses) {
+        status.set(item.page, item.status)
+        if (!history.has(item.page.id)) history.set(item.page.id, new Set())
+        history.get(item.page.id).add(item.page)
+      }
+      const last = pages.at(-1)
+      tail = {
+        sourceId: last.sourceId,
+        page: last.page,
+        titles: mapped.courses.flatMap((c) =>
+          c.chapters.filter((ch) => ch.refs.includes(last.id)).map((ch) => c.name + ' / ' + ch.title),
+        ),
+      }
+      processed++
+      report(
+        purpose +
+          ' · 已完成 ' +
+          processed +
+          ' / ' +
+          total +
+          ' 批' +
+          (cached ? '，复用 ' + cached + ' 批' : ''),
+      )
+    }
+    for (const pages of parts) await packet(pages, focus ? 'enrich' : 'index')
+    // A single targeted second pass can repair missed pages. Never resend
+    // everything because one page is illegible, or loop indefinitely.
+    if (!focus) {
+      const pending = [...status].filter(([, v]) => v === 'review').map(([page]) => page)
+      const retry = []
+      for (let i = 0; i < pending.length; i += 4) {
+        const group = pending.slice(i, i + 4)
+        let batch = []
+        for (const page of group) {
+          if (
+            batch.some((s) => s.id === page.id || s.sourceId !== page.sourceId) ||
+            batch.reduce((n, s) => n + s.text.length, 0) + page.text.length > 14500
+          ) {
+            if (batch.length) retry.push(batch)
+            batch = []
+          }
+          batch.push(page)
+        }
+        if (batch.length) retry.push(batch)
+      }
+      total += retry.length
+      for (const pages of retry) await packet(pages, 'check')
+    }
+    for (const s of sources) {
+      const states = [...(history.get(s.id) || [])].map((p) => status.get(p))
+      s.catalogStatus =
+        !states.length || states.includes('review')
+          ? 'review'
+          : states.includes('indexed')
+            ? 'indexed'
+            : 'no-content'
+    }
+    const courses = book.finish()
+    for (const note of book.warnings) warnings.add(note)
+    const review = sources.filter((s) => s.catalogStatus === 'review')
+    if (review.length)
+      warnings.add(
+        '仍有 ' +
+          review.length +
+          ' 页或片段待核对，包括 ' +
+          review
+            .slice(0, 3)
+            .map((s) => s.label)
+            .join('、') +
+          '。可在公式手册中按章补提。',
+      )
+    if (!courses.length && !focus)
+      warnings.add('没有识别出有原文依据的课程章节，未补造目录。请检查原件是否清晰完整。')
+    const coverage = {
+      pages: sources.length,
+      files: new Set(sources.map((s) => s.sourceId)).size,
+      indexed: sources.filter((s) => s.catalogStatus === 'indexed').length,
+      review: review.length,
+      formulas: courses.reduce((n, c) => n + c.formulas.length, 0),
+      batches: processed,
+      cached,
+      sent,
+    }
+    return { courses, sources, warnings: [...warnings], metadata, coverage, cache }
+  }
+  async function run(options) {
+    const { profile, signal, onProgress } = options
+    const api = options.sourceAPI || Sources
+    signal?.throwIfAborted()
+    onProgress?.('正在本机核对课程原文、页码和附图')
+    const input = options.prepared || (await api.catalogPages(profile, { signal }))
+    return execute(options, input)
+  }
+  async function enrich(options) {
+    const { catalog, courseIndex, chapterIndex } = options
+    const target = catalog?.courses?.[courseIndex],
+      chapter = target?.chapters?.[chapterIndex]
+    if (!target || !chapter) throw Error('未找到要补提的章节。')
+    const ids = new Set(chapter.refs)
+    let sources = catalog.sources.filter((s) => ids.has(s.id) && s.role !== 'schedule')
+    if (options.profile?.materials) {
+      const api = options.sourceAPI || Sources
+      sources = await api.restrictCatalog(options.profile, sources, { signal: options.signal })
+    }
+    if (sources.some((s) => s.image && safe(s.text) !== s.text))
+      throw Error('原页疑似含有口令或密钥，请先去除相关内容后重新整理。')
+    if (!sources.length) throw Error('此章没有可核对的资料页，请重新整理课程。')
+    const result = await execute(
+      { ...options, profile: {} },
+      { sources },
+      { course: target.name, chapter: chapter.title },
+    )
+    const supplements = result.courses.flatMap((c) => c.formulas)
+    // Only this chapter's formulas are replaceable. Retain other course data
+    // and chapter ordering byte-for-byte, including entries from older versions.
+    const formulas = target.formulas.filter((f) => f.chapter === chapter.title)
+    const book = builder()
+    const section = { name: target.name, aim: '', description: '', chapters: [chapter] }
+    book.insert([{ ...section, formulas }])
+    book.insert([{ ...section, formulas: supplements }], true)
+    const combined = book.finish()[0]?.formulas || formulas
+    const others = target.formulas.filter((f) => f.chapter !== chapter.title)
+    if (combined.length + others.length > 6000) capacity()
+    const order = new Map(target.chapters.map((ch, i) => [ch.title, i]))
+    const position = others.findIndex((f) => (order.get(f.chapter) ?? Infinity) > chapterIndex)
+    others.splice(position < 0 ? others.length : position, 0, ...combined)
+    const courses = catalog.courses.map((c, i) => (i === courseIndex ? { ...target, formulas: others } : c))
+    const shared = new Set()
+    for (const c of catalog.courses)
+      for (const ch of c.chapters)
+        if (ch !== chapter) for (const id of ch.refs) if (ids.has(id)) shared.add(id)
+    const updates = new Map(result.sources.map((s) => [s.id, s.catalogStatus]))
+    const updated = catalog.sources.map((s) =>
+      updates.has(s.id) && !(s.catalogStatus === 'review' && shared.has(s.id))
+        ? { ...s, catalogStatus: updates.get(s.id) }
+        : s,
+    )
+    const added = Math.max(0, combined.length - formulas.length)
+    if (sources.length < ids.size)
+      result.warnings.push(
+        '按当前隐私设置仅核对了 ' + sources.length + ' / ' + ids.size + ' 条引用，其他原文没有发送。',
+      )
+    if (!supplements.length) result.warnings.push('本次没有发现可核实的公式，原有内容已保留。')
+    return { ...result, courses, sources: updated, added }
+  }
+  const api = Object.freeze({ run, enrich, estimate, split, merge })
+  if (typeof module !== 'undefined' && module.exports) module.exports = api
+  root.CatalogFlow = api
 })(globalThis)
 
 ;
@@ -13362,13 +16488,13 @@ const Personal = (() => {
     const ka = keys(a)
     return ka.length === keys(b).length && ka.every((k) => Object.hasOwn(b, k) && same(a[k], b[k]))
   }
-  function selection(m) {
+  function selection(m, count) {
     return (
       obj(m) &&
       ['auto', 'full'].includes(m.scope) &&
       array(
         m.selection,
-        10,
+        count,
         (v) => obj(v) && id(v.id) && text(v.pictures, 2000) && text(v.range, 2000) && optDay(v.pickedOn),
       ) &&
       unique(m.selection)
@@ -13380,12 +16506,13 @@ const Personal = (() => {
         str(p.schedule, 30000) &&
         str(p.courses, 30000) &&
         str(p.preferences, 30000) &&
-        selection(p.calendar) &&
+        selection(p.calendar, 24) &&
         (p.calendar.readTimes == null || typeof p.calendar.readTimes === 'boolean') &&
-        selection(p.materials) &&
+        selection(p.materials, 50) &&
         optDay(p.anchor) &&
         optDay(p.preferredOn) &&
         optDay(p.courseOn) &&
+        (p.planDays == null || (Number.isInteger(p.planDays) && range(p.planDays, 1, 90))) &&
         (p.maxMinutes == null || range(p.maxMinutes, 0, 1440)) &&
         Number.isInteger(p.maxTokens) &&
         range(p.maxTokens, 3000, 16000) &&
@@ -13422,15 +16549,22 @@ const Personal = (() => {
     profile(d.profile)
   }
   function refs(a, allowed) {
-    return array(a, 180, (s) => allowed.has(s)) && new Set(a).size === a.length
+    return array(a, 9999, (s) => allowed.has(s)) && new Set(a).size === a.length
   }
   function catalogue(c) {
-    expect(obj(c) && id(c.id) && day(c.date), '目录版本')
+    expect(
+      obj(c) &&
+        id(c.id) &&
+        day(c.date) &&
+        (c.end == null ||
+          (day(c.end) && c.end >= c.date && Date.parse(c.end) - Date.parse(c.date) <= 365 * 86400000)),
+      '目录版本',
+    )
     profile(c.profile)
     expect(
       array(
         c.sources,
-        180,
+        9999,
         (s) =>
           obj(s) &&
           str(s.id, 5) &&
@@ -13460,7 +16594,7 @@ const Personal = (() => {
         if (
           !array(
             k.chapters,
-            200,
+            1000,
             (t) =>
               obj(t) &&
               str(t.title, 400) &&
@@ -13475,7 +16609,7 @@ const Personal = (() => {
         const titles = new Set(k.chapters.map((t) => t.title))
         return array(
           k.formulas,
-          400,
+          6000,
           (f) =>
             obj(f) &&
             str(f.latex, 6000) &&
@@ -13489,7 +16623,7 @@ const Personal = (() => {
       }),
       '课程、公式或出处',
     )
-    return { date: c.date, allowed }
+    return { date: c.date, end: c.end || c.date, allowed }
   }
   function feedback(f) {
     return (
@@ -13510,6 +16644,7 @@ const Personal = (() => {
       str(s.title, 400) &&
       s.title.trim() &&
       text(s.chapter, 400) &&
+      (s.related == null || array(s.related, 1000, (v) => str(v, 400))) &&
       text(s.method, 2000) &&
       text(s.reason, 2000) &&
       text(s.goal, 2000) &&
@@ -13539,6 +16674,7 @@ const Personal = (() => {
       '版本列表',
     )
     const catalogs = new Map()
+    const covers = (row, date) => !!row && row.date <= date && date <= row.end
     for (const c of p.catalogs) {
       const evidence = catalogue(c)
       expect(!catalogs.has(c.id), '目录编号')
@@ -13561,9 +16697,15 @@ const Personal = (() => {
             id(d.id) &&
             !ids.has(d.id) &&
             day(d.date) &&
+            (d.period == null ||
+              (day(d.period.start) &&
+                day(d.period.end) &&
+                d.period.start <= d.date &&
+                d.period.end >= d.date &&
+                Date.parse(d.period.end) - Date.parse(d.period.start) < 90 * 86400000)) &&
             (!active || !dates.has(d.date)) &&
             stamp(d.at) &&
-            catalogs.get(d.catalog)?.date === d.date &&
+            covers(catalogs.get(d.catalog), d.date) &&
             clock(d.after, true) &&
             text(d.adjust, 12000) &&
             optDay(d.adjustedOn) &&
@@ -13602,7 +16744,7 @@ const Personal = (() => {
             obj(s) &&
               id(s.id) &&
               !seen.has(s.id) &&
-              c?.date === d.date &&
+              covers(c, d.date) &&
               task(s, c.allowed) &&
               s.start >= end,
             '时段、资料引用或学习反馈',
@@ -13656,7 +16798,7 @@ const Personal = (() => {
     const p = book?.planner
     expect(obj(p) && Array.isArray(p.catalogs) && Array.isArray(book.spaces), '共享原文结构')
     const row = (r) => {
-      expect(obj(r) && Array.isArray(r.sources) && r.sources.length <= 180, '共享原文列表')
+      expect(obj(r) && Array.isArray(r.sources) && r.sources.length <= 9999, '共享原文列表')
       return { ...r, sources: r.sources.map(transform) }
     }
     const spaces = book.spaces.map((s) => {
@@ -13878,6 +17020,7 @@ const StudyBook = (() => {
       (!c.prior || idOK(c.prior)) &&
       string(c.question, 2400) &&
       string(c.profile, 500) &&
+      text(c.preferences, 30000) &&
       ['auto', 'full'].includes(c.scope) &&
       (c.context == null || typeof c.context === 'boolean') &&
       (c.limit == null || [3000, 6000, 10000, 16000].includes(c.limit)) &&
@@ -13889,7 +17032,7 @@ const StudyBook = (() => {
       (c.drafts == null ||
         (!nested && Array.isArray(c.drafts) && c.drafts.every((v) => demand(v, true) && !v.id && !v.runs))) &&
       unique(c.selection) &&
-      c.selection.length <= 10 &&
+      c.selection.length <= (c.course?50:10) &&
       c.selection.every((v) => text(v.range, 2000) && text(v.pictures, 2000))
     )
   }
@@ -13915,6 +17058,7 @@ const StudyBook = (() => {
     const keys = [
       'question',
       'profile',
+      'preferences',
       'selection',
       'scope',
       'context',
@@ -14351,6 +17495,7 @@ const emptyStudy = () => ({
   composer: Studio.empty(),
   labComposer: { ...Studio.empty(), mode: 'experiment' },
   model: 'deepseek-flash',
+  inlineExperiments: true,
   planner: Strategy.initial(),
 })
 const asRequest = (r) =>
@@ -14406,6 +17551,7 @@ function validateBook(y) {
     StudyBook.unique(y.spaces) &&
     y.spaces.every(StudyBook.valid) &&
     StudyBook.composer(y.composer, 'study') &&
+    (y.inlineExperiments == null || typeof y.inlineExperiments === 'boolean') &&
     StudyBook.composer(y.labComposer, 'experiment') &&
     ['custom', 'attempts', 'docs', 'links', 'projects', 'tasks', 'exams', 'events'].every((k) =>
       Array.isArray(y[k]),
@@ -14479,6 +17625,7 @@ function parseBook(raw) {
     return v
   })
 }
+const courseCheckpointKey = 'v2-course-checkpoint'
 async function bootStudy() {
   try {
     const scope = typeof ModelClient === 'undefined' ? '' : ModelClient.scope || ''
@@ -14638,6 +17785,9 @@ async function writeStudy() {
         for (const [id, value] of records) {
           if (!value) {
             files.delete(id)
+            // A partial index may mention the deleted file. Invalidate it
+            // atomically with the original, keeping the completed study log.
+            store.delete(courseCheckpointKey)
             continue
           }
           try {
@@ -14979,6 +18129,7 @@ function mergeBooks(y) {
   if (fresh) {
     next.rememberProfile = y.rememberProfile === true
     next.model = y.model
+    next.inlineExperiments = y.inlineExperiments !== false
     next.theme = y.theme === 'dark' ? 'dark' : 'light'
     next.last = y.last || null
     next.examDate = /^\d{4}-\d\d-\d\d$/.test(y.examDate) ? y.examDate : ''
@@ -15052,21 +18203,44 @@ async function restore(o) {
     // Compare the actual cited pages, without copying long excerpts into keys.
     const texts = new Map(),
       groups = new Map()
+    const intern = (value) => {
+      if (!texts.has(value)) texts.set(value, texts.size)
+      return texts.get(value)
+    }
     function key(record, items) {
       const byId = new Map((record.sources || []).map((s) => [s.id, s]))
       const refs = (list) =>
         list.map((id) => {
           const s = byId.get(id)
-          if (!texts.has(s.text)) texts.set(s.text, texts.size)
-          return [s.sourceId, s.page, !!s.image, texts.get(s.text)]
+          return [
+            intern(s.sourceId),
+            s.page,
+            !!s.image,
+            s.figure || 0,
+            intern(s.text),
+            intern(s.catalogStatus),
+          ]
         })
       return JSON.stringify(
         items.map((c) => [
-          c.name,
-          c.aim,
-          c.description,
-          c.chapters.map((t) => [t.title, t.summary, t.goal, t.topics, refs(t.refs)]),
-          c.formulas.map((f) => [f.name, f.latex, f.chapter, f.meaning, f.conditions, refs(f.refs)]),
+          intern(c.name),
+          intern(c.aim),
+          intern(c.description),
+          c.chapters.map((t) => [
+            intern(t.title),
+            intern(t.summary),
+            intern(t.goal),
+            t.topics.map(intern),
+            refs(t.refs),
+          ]),
+          c.formulas.map((f) => [
+            intern(f.name),
+            intern(f.latex),
+            intern(f.chapter),
+            intern(f.meaning),
+            intern(f.conditions),
+            refs(f.refs),
+          ]),
         ]),
       )
     }
@@ -15124,11 +18298,7 @@ async function restore(o) {
   }
   const rich = (s) => Classroom.rich(s)
   const pad = (n) => String(n + 1).padStart(2, '0')
-  const norm = (s) =>
-    String(s || '')
-      .normalize('NFKC')
-      .toLowerCase()
-      .replace(/[\s\\{}$]/g, '')
+  const norm = (s) => Atlas.searchKey(s)
   const matches = (q, ...fields) => !q || fields.some((s) => norm(s).includes(q))
   const number = (v, items, field) => {
     if (v == null || v === '') return -1
@@ -15139,7 +18309,7 @@ async function restore(o) {
     `<a class="btn ${cls}" href="${href}">${icon ? ico(icon) : ''}${esc(label)}</a>`
   const customize = () => link('#custom/courses', '定制课程', '', 'settings')
   const wrapper = (kind, html, id = '') =>
-    `<div id="atlas" data-view="${kind}" data-catalog="${esc(id)}">${html}</div>`
+    `<div id="atlas" data-view="${kind}" data-catalog="${esc(id)}"><div id="plan-live" role="status"></div><p id="plan-error" class="danger" role="alert"></p>${html}</div>`
   const icon = (name) => `<span class="atlas-icon">${ico(name)}</span>`
   const title = (
     heading,
@@ -15148,15 +18318,61 @@ async function restore(o) {
     edition = '',
   ) => `<div class="atlas-title"><div><h1>${heading}</h1>
     <p class="sub">${esc(subtitle)}${edition}</p></div><div class="actions">${buttons}</div></div>`
-  const formulaLink = (view, i, text) =>
-    `<a href="${formulasURL(view.id)}" data-atlas-course="${i}" class="btn">${ico('sigma')}${esc(text)}</a>`
+  const formulaLink = (view, i, text, j = '') =>
+    `<a href="${formulasURL(view.id)}" data-atlas-course="${i}" data-atlas-chapter="${j}" class="btn">${ico('sigma')}${esc(text)}</a>`
+  // A course button and the timetable must open the same lesson. A matching
+  // course name alone isn't enough: another textbook may use the same name.
+  function scheduled(view, course, chapter = '') {
+    const p = plan()
+    if (!view?.record?.id || !p.days?.length || !course || typeof Planner.learnSlot !== 'function') return
+    const group = catalogGroups(records(), p.current).find((row) => row.ids.has(view.record.id))
+    const allowed = group?.ids || new Set([view.record.id])
+    const slots = new Map()
+    for (const room of data.spaces || []) {
+      if (room.archived || room.mode === 'experiment' || !room.slotId || !room.runs?.length) continue
+      const prev = slots.get(room.slotId)
+      if (!prev || prev.updated < room.updated) slots.set(room.slotId, room)
+    }
+    let resume, next, past, review
+    const now = localDay()
+    for (const d of p.days) {
+      for (const s of d.slots) {
+        if (!allowed.has(s.catalog) || s.course !== course.name) continue
+        if (chapter && chapter !== s.chapter && !s.related?.includes(chapter)) continue
+        const room = slots.get(s.id)
+        const item = { date: d.date, slot: s, room: room?.planDate === d.date ? room : undefined }
+        if (item.room && (!review || review.room.updated < item.room.updated)) review = item
+        if (Cadence.completion(s.feedback).closed) continue
+        if (item.room && (!resume || resume.room.updated < item.room.updated)) resume = item
+        if (d.date >= now) next ??= item
+        else past = item
+      }
+    }
+    return resume || next || past || review
+  }
+  function labelFor(item) {
+    return item?.room ? '继续上课' : item ? '按课表上课' : '开始上课'
+  }
+  function start(view, i) {
+    const item = scheduled(view, view.items[i])
+    const title = item ? item.date + ' ' + item.slot.start + ' · ' + item.slot.title : '按章节目标生成本课'
+    return `<button type="button" class="btn primary" data-direct="${i}" title="${esc(title)}">${ico('book')}${labelFor(item)}</button>`
+  }
+  const enrichButton = (i, j, chapter) =>
+    chapter?.refs?.length
+      ? `<button type="button" class="btn" data-atlas-enrich="${i}:${j}">补提本章公式</button>`
+      : ''
+  const reindex = (view) =>
+    view.id || !view.sources.some((s) => s.role !== 'schedule')
+      ? ''
+      : '<button type="button" class="btn" data-atlas-reindex>重新整理全部课程资料</button>'
   const courseLink = (view, i, j) => coursesURL(view.id, i, j ?? '')
   const stat = (c) => `${c.chapters.length} 章　·　${c.formulas.length} 条公式`
   const summary = (s, cls = '') => (s ? `<div class="atlas-prose ${cls}">${rich(s)}</div>` : '')
   const empty = (isFormula = false) => `<article class="card atlas-empty">
     ${icon(isFormula ? 'sigma' : 'book')}
     <h2>${isFormula ? '还没有个人公式' : '准备你的第一门课'}</h2>
-    <p>${isFormula ? '先在课程定制中选择资料，说明要整理哪些公式、符号和适用条件。' : '选择自己的讲义、教材或笔记，再写下学习目标。整理好的课程和章节会出现在这里。'}</p>
+    <p>${isFormula ? '在课程定制中上传讲义或教材，按章查看原文中的公式、符号和适用条件。' : '选择自己的讲义、教材或笔记，再写下学习目标。整理好的课程和章节会出现在这里。'}</p>
     ${link('#custom/courses', '去定制课程', 'primary', 'book')}
   </article>`
   function stale(label, id = '', formula = false) {
@@ -15194,8 +18410,8 @@ async function restore(o) {
                 .join('')}</div>`
             : ''
         }
-        <div class="actions">${link(courseLink(view, i), '查看课程', 'primary')}
-          ${c.formulas.length ? formulaLink(view, i, '本课公式') : ''}
+        <div class="actions">${start(view, i)}${link(courseLink(view, i), '查看课程')}
+          ${c.formulas.length || c.chapters.length ? formulaLink(view, i, '本课公式') : ''}
         </div>
       </article>`
       })
@@ -15204,40 +18420,52 @@ async function restore(o) {
   }
   function referenceList(view, refs) {
     if (!refs.length) return '<p class="atlas-missing">这是学习建议，尚未在本轮材料中定位到原文。</p>'
-    const names = new Map(view.sources.map((s) => [s.id, s.label]))
-    return `<div class="atlas-sources" aria-label="资料来源">${refs
+    const names = (view.names ||= new Map(view.sources.map((s) => [s.id, s.label])))
+    const buttons = refs
+      .slice(0, 12)
       .map(
         (ref) => `<button type="button" class="atlas-ref"
       data-atlas-ref="${esc(ref)}" title="${esc(names.get(ref) || ref)}"><b>${esc(ref)}</b><span>${esc(names.get(ref) || '查看原文')}</span></button>`,
       )
-      .join('')}</div>`
+      .join('')
+    const more =
+      refs.length > 12
+        ? `<button type="button" class="btn" data-more-refs="${esc(refs.slice(12).join(','))}">另有 ${refs.length - 12} 处原文</button>`
+        : ''
+    return `<div class="atlas-sources" aria-label="资料来源">${buttons}${more}</div>`
+  }
+  function formulaBody(view, f) {
+    const latex = f.latex.length <= 900 ? rich('$$' + f.latex + '$$') : `<code>${esc(f.latex)}</code>`
+    return `${f.name ? `<h3>${esc(f.name)}</h3>` : ''}
+      <div class="atlas-math" tabindex="0" aria-label="公式">${latex}</div>
+      ${f.meaning ? `<div class="atlas-note"><b>含义</b>${summary(f.meaning)}</div>` : ''}
+      ${f.conditions ? `<div class="atlas-note"><b>适用条件</b>${summary(f.conditions)}</div>` : ''}
+      ${referenceList(view, f.refs)}`
   }
   function formulaCard(view, c, i, f, k, inChapter = false) {
     const j = f.chapter ? c.chapters.findIndex((ch) => ch.title === f.chapter) : -1
     const href = courseLink(view, i, j < 0 ? null : j)
-    const latex = f.latex.length <= 900 ? rich('$$' + f.latex + '$$') : `<code>${esc(f.latex)}</code>`
     return `<article class="card atlas-formula" data-atlas-formula="${i}:${k}">
       ${inChapter ? '' : `<a class="atlas-link" href="${href}">${esc(c.name)}${f.chapter ? ' · ' + esc(f.chapter) : ''}</a>`}
-      ${f.name ? `<h3>${esc(f.name)}</h3>` : ''}
-      <div class="atlas-math" tabindex="0" aria-label="公式">${latex}</div>
-      ${f.meaning ? `<div class="atlas-note"><b>含义</b>${summary(f.meaning)}</div>` : ''}
-      ${f.conditions ? `<div class="atlas-note"><b>适用条件</b>${summary(f.conditions)}</div>` : ''}
-      ${referenceList(view, f.refs)}
+      ${formulaBody(view, f)}
       <div class="actions"><button type="button" class="btn" data-atlas-derive="${i}:${k}">研习推导</button>
         ${inChapter ? '' : link(href, j < 0 ? '查看课程' : '查看章节', 'plain')}
       </div>
     </article>`
   }
   const more = () => '<button type="button" class="btn atlas-more" data-atlas-more>显示更多公式</button>'
-  function formulaResults(view, filter = '', query = '', limit = 18) {
+  function formulaResults(view, filter = '', query = '', limit = 18, chapter = '') {
     const q = norm(query)
     const found = []
     view.items.forEach((c, i) => {
       if (filter !== '' && String(i) !== filter) return
       c.formulas.forEach((f, k) => {
+        if (chapter !== '' && f.chapter !== c.chapters[+chapter]?.title) return
         if (matches(q, c.name, f.chapter, f.name, f.latex, f.meaning, f.conditions)) found.push([c, i, f, k])
       })
     })
+    if (!found.length && !q)
+      return '<div class="card atlas-empty"><h2>这里还没有收录公式</h2><p>有些原文只有概念或目录。可打开章节核对原文，或补提这一章。</p></div>'
     if (!found.length) return noMatch()
     const rows = found
       .slice(0, limit)
@@ -15246,6 +18474,75 @@ async function restore(o) {
     return `<p class="sub atlas-count" role="status">共 ${found.length} 条公式</p>
       <div class="atlas-grid">${rows}</div>${found.length > limit ? more() : ''}`
   }
+  // Formula citations and page-level review are separate counts. An old
+  // catalogue lacking per-page status must not appear to be fully reviewed.
+  function coverage(view, filter = '', chapter = '') {
+    const byId = (view.sourceById ||= new Map(view.sources.map((s) => [s.id, s])))
+    const subjects = view.items
+      .map((course, i) => ({ course, i }))
+      .filter(({ i }) => filter === '' || String(i) === filter)
+    const pages = new Set(),
+      cited = new Set(),
+      review = new Set()
+    let total = 0,
+      withFormulas = 0,
+      controls = ''
+    for (const { course: c, i } of subjects) {
+      const counts = new Map()
+      const chosen = chapter !== '' ? c.chapters[+chapter] : null
+      for (const f of c.formulas) {
+        counts.set(f.chapter, (counts.get(f.chapter) || 0) + 1)
+        if (!chosen || f.chapter === chosen.title) for (const id of f.refs) cited.add(id)
+      }
+      const rows = c.chapters.map((ch, j) => {
+        const count = counts.get(ch.title) || 0
+        let pending = 0
+        for (const id of ch.refs) {
+          if (byId.get(id)?.catalogStatus === 'review') pending++
+          if (!chosen || ch === chosen) pages.add(id)
+        }
+        if (!chosen || chosen === ch) {
+          total++
+          if (count) withFormulas++
+        }
+        return { count, pending, ch, j }
+      })
+      if (filter !== '' && rows.length) {
+        const options = rows
+          .map(
+            ({ ch, j, count, pending }) =>
+              `<option value="${j}" ${String(j) === chapter ? 'selected' : ''}>${esc(ch.title)} · ${count} 条${pending ? ' · ' + pending + ' 页待核对' : ''}</option>`,
+          )
+          .join('')
+        controls = `<div class="catalog-section-filter">
+          <select id="atlas-chapter" aria-label="按章节筛选"><option value="">本课全部章节</option>${options}</select>
+          ${chosen ? link(courseLink(view, i, +chapter), '打开章节') + enrichButton(i, +chapter, chosen) : ''}
+        </div>`
+      }
+    }
+    if (filter === '' || (view.items.length === 1 && chapter === ''))
+      for (const s of view.sources) if (s.role !== 'schedule') pages.add(s.id)
+    for (const id of cited) pages.add(id)
+    for (const id of pages) if (byId.get(id)?.catalogStatus === 'review') review.add(id)
+    const pageCount = (set) =>
+      new Set(
+        [...set].map((id) => {
+          const p = byId.get(id)
+          return p?.sourceId && p.page ? p.sourceId + ':' + p.page : id
+        }),
+      ).size
+    const historical = pages.size && ![...pages].some((id) => byId.get(id)?.catalogStatus)
+    const selector =
+      filter === '' ? '<p class="sub">选择课程后，可逐章核对原页、查看公式数量或补提。</p>' : ''
+    const note = historical ? '旧目录没有逐页整理记录，可重新整理。' : '点公式下的页码可对照原文。'
+    return `<div class="catalog-stats">
+        <div><b>${withFormulas}<small> / ${total}</small></b><span>收录公式的章节</span></div>
+        <div><b>${pageCount(cited)}<small> / ${pageCount(pages)}</small></b><span>公式引用原页</span></div>
+        <div class="${review.size ? 'catalog-attention' : ''}"><b>${historical ? '—' : pageCount(review)}</b><span>待核对原页</span></div>
+      </div>${controls}${selector}
+      ${review.size ? `<details class="catalog-review"><summary>查看待核对的 ${pageCount(review)} 页</summary>${referenceList(view, [...review])}</details>` : ''}
+      <p class="sub">${note}</p>`
+  }
   let pendingCourse = null
   function formulas(id) {
     const view = catalog(id),
@@ -15253,7 +18550,10 @@ async function restore(o) {
     pendingCourse = null
     if (!view) return stale('份课程目录', '', true)
     const { items } = view
-    const filter = pending && pending.id === view.id && items[pending.i] ? pending.i : ''
+    const filter =
+      pending && pending.id === view.id && items[pending.i] ? pending.i : items.length === 1 ? '0' : ''
+    const chapter =
+      filter !== '' && pending && pending.j !== '' && items[filter]?.chapters[pending.j] ? pending.j : ''
     const any = items.some((c) => c.formulas.length)
     const top = title(
       '公式手册',
@@ -15261,7 +18561,7 @@ async function restore(o) {
       picker(view) + customize(),
       equivalentEdition(view, true),
     )
-    if (!any)
+    if (!any && !items.some((c) => c.chapters.length))
       return wrapper(
         'formulas',
         top +
@@ -15279,7 +18579,11 @@ async function restore(o) {
         ${items.map((c, i) => `<option value="${i}" ${String(i) === filter ? 'selected' : ''}>${esc(c.name)}（${c.formulas.length}）</option>`).join('')}
       </select>
       ${search('查找个人公式', '搜索公式、符号、章节或条件')}
-    </div><div id="atlas-results">${formulaResults(view, filter)}</div>`,
+    </div>
+    <section class="card catalog-coverage">
+      <div class="catalog-coverage-title"><h2>章节与出处</h2>${reindex(view)}</div>
+      <div id="catalog-evidence">${coverage(view, filter, chapter)}</div>
+    </section><div id="atlas-results">${formulaResults(view, filter, '', 18, chapter)}</div>`,
       view.id,
     )
   }
@@ -15301,7 +18605,7 @@ async function restore(o) {
       <h1>${esc(c.name)}</h1>
       ${summary(c.description)}
       ${c.aim ? `<section class="atlas-goal"><h3>课程目标</h3>${summary(c.aim)}</section>` : ''}
-      <div class="actions">${c.chapters.length ? link(courseLink(view, i, 0), '开始第一章', 'primary', 'book') : `<button class="btn primary" data-direct="${i}">${ico('book')}按课程目标研习</button> ${customize()}`}${c.formulas.length ? formulaLink(view, i, '查看本课公式') : ''}</div>
+      <div class="actions">${start(view, i)}${c.chapters.length ? link(courseLink(view, i, 0), '查看第一章') : customize()}${c.formulas.length || c.chapters.length ? formulaLink(view, i, '查看本课公式') : ''}</div>
     </article>
     ${
       c.chapters.length
@@ -15321,13 +18625,14 @@ async function restore(o) {
       <div class="atlas-strip"><span>第 ${pad(j)} 章</span><span>${ch.topics.length} 个知识点</span></div>
       <h1>${esc(ch.title)}</h1>${summary(ch.summary)}
       ${ch.goal ? `<section class="atlas-goal"><h3>学习目标</h3>${summary(ch.goal)}</section>` : ''}
-      ${ch.topics.length ? `<h3>选择你想细学的知识点</h3><div class="atlas-topics">${ch.topics.map((t, n) => `<button type="button" class="btn" data-atlas-topic="${n}" aria-pressed="false">${esc(t)}</button>`).join('')}</div>` : ''}
-      ${referenceList(view, ch.refs)}
       <form id="atlas-ask">
-        <label>本章想解决什么问题？<textarea name="question" rows="2" maxlength="1600" placeholder="选填，留空时按本章目标研习"></textarea></label>
-        <div class="actions"><button type="submit" class="btn primary" value="study">${ico('book')}进入研习</button>
-          <button type="submit" class="btn" value="experiment">${ico('flask')}交互实验</button></div>
+        <div class="actions"><button type="submit" class="btn primary" value="study">${ico('book')}开始上课</button>
+        ${formulaLink(view, i, '本章公式 · ' + formulas.length, j)}${enrichButton(i, j, ch)}</div>
+        ${ch.topics.length ? `<h3>本章知识点</h3><div class="atlas-topics">${ch.topics.map((t, n) => `<button type="button" class="btn" title="从这里开讲" data-atlas-topic="${n}" aria-pressed="false">${esc(t)}</button>`).join('')}</div>` : ''}
+        <details class="catalog-extra"><summary>补充本课要求（选填）</summary>
+        <textarea name="question" aria-label="本课补充要求" rows="2" maxlength="1600" placeholder="默认沿用已设置的学习目标和偏好"></textarea></details>
       </form>
+      ${referenceList(view, ch.refs)}
     </article>
     ${
       formulas.length
@@ -15335,7 +18640,7 @@ async function restore(o) {
             .slice(0, 8)
             .map(([f, k]) => formulaCard(view, c, i, f, k, true))
             .join('')}
-      ${formulas.length > 8 ? formulaLink(view, i, '浏览全部公式') : ''}</section>`
+      ${formulas.length > 8 ? formulaLink(view, i, '浏览本章全部公式', j) : ''}</section>`
         : ''
     }
     <div class="atlas-turn">${link(courseLink(view, i, j > 0 ? j - 1 : null), j > 0 ? '← 上一章' : '← 课程概览')}
@@ -15351,7 +18656,7 @@ async function restore(o) {
       const header = title(
         '我的课程',
         items.length ? `我的 ${items.length} 门课程 · ${total} 个章节` : '用自己的资料建立课程，按章节研习。',
-        picker(view) + (items.length ? customize() : ''),
+        picker(view) + (items.length ? reindex(view) + customize() : ''),
         equivalentEdition(view),
       )
       return wrapper(
@@ -15392,14 +18697,17 @@ async function restore(o) {
       }
     const input = $('#atlas-search', root),
       filter = $('#atlas-course', root),
+      evidence = $('#catalog-evidence', root),
       results = $('#atlas-results', root)
     let limit = 18,
+      chosen = $('#atlas-chapter', root)?.value || '',
       selected = -1,
       busy = false
-    const refresh = () => {
+    const refresh = (updateCoverage = false) => {
+      if (evidence && updateCoverage) evidence.innerHTML = coverage(view, filter.value, chosen)
       if (results)
         results.innerHTML = filter
-          ? formulaResults(view, filter.value, input.value, limit)
+          ? formulaResults(view, filter.value, input.value, limit, chosen)
           : cards(view, input.value)
     }
     if (input)
@@ -15410,14 +18718,41 @@ async function restore(o) {
     if (filter)
       filter.onchange = () => {
         limit = 18
-        refresh()
+        chosen = ''
+        refresh(true)
       }
+    if (evidence)
+      evidence.onchange = (event) => {
+        if (event.target.id !== 'atlas-chapter') return
+        limit = 18
+        chosen = event.target.value
+        refresh(true)
+        $('#atlas-chapter', root)?.focus({ preventScroll: true })
+      }
+    async function analyze(trigger, indices) {
+      if (busy) return
+      busy = true
+      trigger.disabled = true
+      const error = $('#plan-error', root)
+      error.textContent = ''
+      try {
+        if (indices) {
+          const [courseIndex, chapterIndex] = indices.split(':').map(Number)
+          await Planner.enrich({ catalog: record, courseIndex, chapterIndex })
+        } else await Planner.reindex()
+      } catch (err) {
+        error.textContent = err?.message || '资料未能整理完成，已保留原有课程。'
+      } finally {
+        busy = false
+        trigger.disabled = false
+      }
+    }
     async function learn(trigger, payload) {
       if (busy) return
       busy = true
       if (trigger) trigger.disabled = true
       try {
-        await Planner.learn(record === plan() ? payload : { ...payload, catalog: record })
+        await Planner.learn({ ...payload, auto: true, ...(record === plan() ? {} : { catalog: record }) })
       } catch (error) {
         toast(error?.message || '无法进入研习，请重新打开课程。')
       } finally {
@@ -15426,9 +18761,40 @@ async function restore(o) {
       }
     }
     const ask = $('#atlas-ask', root)
-    if (ask)
+    async function openSlot(trigger, item) {
+      if (busy) return
+      busy = true
+      if (trigger) trigger.disabled = true
+      try {
+        await Planner.learnSlot(item.date, item.slot.id)
+      } catch (error) {
+        toast(error.message || '这节课已更新，请重新打开课表。')
+      } finally {
+        busy = false
+        if (trigger) trigger.disabled = false
+      }
+    }
+    function chapterSlot() {
+      if (!ask || selected >= 0 || ask.elements.question.value.trim()) return
+      const [i, j] = $('[data-atlas-location]', root).dataset.atlasLocation.split(':').map(Number)
+      return scheduled(view, items[i], items[i]?.chapters[j]?.title)
+    }
+    function updateLessonLabel() {
+      if (!ask) return
+      const item = chapterSlot()
+      const button = $('button[value=study]', ask)
+      button.innerHTML = ico('book') + labelFor(item)
+      button.title = item
+        ? item.date + ' ' + item.slot.start + ' · ' + item.slot.title
+        : '根据本章内容和补充要求生成一节新课'
+    }
+    if (ask) {
+      updateLessonLabel()
+      ask.elements.question.addEventListener('input', updateLessonLabel)
       ask.onsubmit = (e) => {
         e.preventDefault()
+        const item = chapterSlot()
+        if (item) return openSlot(e.submitter, item)
         const [i, j] = $('[data-atlas-location]', root).dataset.atlasLocation.split(':').map(Number)
         const course = items[i],
           ch = course.chapters[j]
@@ -15440,32 +18806,44 @@ async function restore(o) {
           chapter: ch.title,
           question,
           refs: [...ch.refs],
-          mode: e.submitter?.value === 'experiment' ? 'experiment' : 'study',
+          mode: 'study',
         })
       }
+    }
     root.onclick = (e) => {
       const action = e.target.closest('button,a')
       if (!action || !root.contains(action)) return
       const d = action.dataset
+      if (d.atlasReindex != null || d.atlasEnrich != null) return analyze(action, d.atlasEnrich)
+      if (d.moreRefs) {
+        const holder = document.createElement('div')
+        holder.innerHTML = referenceList(view, d.moreRefs.split(','))
+        action.replaceWith(...holder.firstElementChild.childNodes)
+        return
+      }
       if (d.direct != null) {
         const course = items[+d.direct]
+        const item = scheduled(view, course)
+        if (item) return openSlot(action, item)
+        const first = course?.chapters[0]
         if (course)
           learn(action, {
             course: course.name,
-            chapter: '',
-            question: course.aim || course.name,
-            refs: [],
+            chapter: first?.title || '',
+            question: first?.goal || first?.title || course.aim || course.name,
+            refs: [...(first?.refs || [])],
             mode: 'study',
           })
       }
       if (d.atlasCourse != null && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey)
-        pendingCourse = { id: view.id, i: d.atlasCourse }
+        pendingCourse = { id: view.id, i: d.atlasCourse, j: d.atlasChapter || '' }
       if (d.atlasRef) Sources.reference({ sources: view.sources }, d.atlasRef)
       if (d.atlasClear != null) {
         input.value = ''
         if (filter) filter.value = ''
+        chosen = ''
         limit = 18
-        refresh()
+        refresh(true)
         input.focus()
       }
       if (d.atlasMore != null) {
@@ -15475,6 +18853,7 @@ async function restore(o) {
       if (d.atlasTopic != null) {
         const n = Number(d.atlasTopic)
         selected = n === selected ? -1 : n
+        updateLessonLabel()
         root
           .querySelectorAll('[data-atlas-topic]')
           .forEach((el) => el.setAttribute('aria-pressed', String(+el.dataset.atlasTopic === selected)))
@@ -15493,7 +18872,86 @@ async function restore(o) {
       }
     }
   }
-  globalThis.AtlasView = Object.freeze({ courses, formulas, mount })
+  // An S-number is only local to one catalogue. Reopen the slot's own
+  // edition. Outside a timetable require the actual same file and page.
+  function roomSheet(space, slot) {
+    if (!space?.course) return
+    const record = slot?.catalog ? records().find((c) => c.id === slot.catalog) : plan()
+    const source = record?.courses?.find((c) => c.name === space.course)
+    if (!source?.formulas?.length) return
+    const chapters = new Set([slot?.chapter || space.chapter, ...(slot?.related || [])].filter(Boolean))
+    if (!chapters.size) return
+    const pages = new Map((record.sources || []).filter((p) => p.role !== 'schedule').map((p) => [p.id, p]))
+    const direct = slot?.catalog && slot.course === space.course
+    const allowed = new Set()
+    if (!direct) {
+      const key = (s) => JSON.stringify([s.sourceId, s.page, s.figure || 1])
+      const seen = new Set((space.runs || []).flatMap((run) => (run.sources || []).map(key)))
+      for (const [id, s] of pages) if (seen.has(key(s))) allowed.add(id)
+    }
+    const selected = source.formulas.filter(
+      (f) => chapters.has(f.chapter) && f.refs?.some((id) => (direct ? pages.has(id) : allowed.has(id))),
+    )
+    if (!selected.length) return
+    const sources = [...pages.values()]
+    const items = Atlas.normalize([{ ...source, formulas: selected }], sources)[0]?.formulas || []
+    if (!items.length) return
+    return { sources, items, heading: [space.course, ...chapters].join(' · ') }
+  }
+  function showRoomSheet(view, query = '', limit = 12, at = 0) {
+    if (!view) return toast('这节课暂时没有可核对的公式。')
+    modal(
+      '本章公式',
+      `<div class="room-sheet"><p class="sub">${esc(view.heading)}</p>
+      <div class="sheet-find"><input type="search" aria-label="查找本章公式" maxlength="160" autocomplete="off" value="${esc(query)}" placeholder="按公式名、符号或条件查找"><span class="sub" role="status"></span></div>
+      <div class="sheet-results"></div></div>`,
+    )
+    const dialog = $('#dialog'),
+      root = $('.room-sheet', dialog),
+      input = $('input', root)
+    const refresh = () => {
+      const q = norm(input.value)
+      const found = view.items.filter((f) => matches(q, f.name, f.latex, f.meaning, f.chapter, f.conditions))
+      $('[role=status]', root).textContent = found.length + ' 条'
+      $('.sheet-results', root).innerHTML = found.length
+        ? found
+            .slice(0, limit)
+            .map((f) => `<article>${formulaBody(view, f)}</article>`)
+            .join('') + (found.length > limit ? more() : '')
+        : '<p>本章没有匹配项。换个符号或关键词试试。</p>'
+    }
+    input.oninput = () => {
+      limit = 12
+      refresh()
+      dialog.scrollTop = 0
+    }
+    root.onclick = (event) => {
+      const btn = event.target.closest('button')
+      if (!btn) return
+      const d = btn.dataset
+      if (d.atlasMore != null) {
+        limit += 12
+        refresh()
+      }
+      if (d.moreRefs) btn.outerHTML = referenceList(view, d.moreRefs.split(','))
+      if (d.atlasRef) {
+        const scroll = dialog.scrollTop
+        Sources.reference(view, d.atlasRef)
+        const cited = $('#cited', dialog)
+        if (!cited) return
+        const back = document.createElement('button')
+        back.type = 'button'
+        back.className = 'btn plain'
+        back.textContent = '← 返回本章公式'
+        back.onclick = () => showRoomSheet(view, input.value, limit, scroll)
+        cited.before(back)
+        back.focus({ preventScroll: true })
+      }
+    }
+    refresh()
+    dialog.scrollTop = at
+  }
+  globalThis.AtlasView = Object.freeze({ courses, formulas, mount, roomSheet, showRoomSheet })
 })()
 
 ;
@@ -15734,6 +19192,7 @@ const Studio = (() => {
       minute: '2-digit',
     })
   let running = null,
+    preparing = null,
     cleanups = [],
     autosave,
     link = null
@@ -15756,6 +19215,9 @@ const Studio = (() => {
     if (autosave) persist()
   }
   window.addEventListener('pagehide', flush)
+  // Begin the transaction before the storage layer checks for pending
+  // writes. A pagehide-only write can be cancelled by a fast reload.
+  window.addEventListener('beforeunload', flush)
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) flush()
   })
@@ -15799,38 +19261,102 @@ const Studio = (() => {
     const list = sorted(archived).slice(0, n)
     return list.length
       ? `<div class="grid tiles">${list.map(roomCard).join('')}</div>`
-      : `<div class="card empty-room"><span class="iconBox">${ico('folder')}</span><div><h3>从手头的一页资料开始</h3><p class="sub">上传讲义、实验数据或一道题，写下你想弄懂的地方。推导、交互图和作答会保存在这里。</p></div></div>`
+      : `<div class="card empty-room"><span class="iconBox">${ico('folder')}</span><div><h3>从手头的一页资料开始</h3><p class="sub">按计划上课或直接上传讲义。讲解、推导、互动实验和作答会保存在这里。</p></div></div>`
   }
   function focus(space) {
     const run = active(space)
     if (!run || space.focus == null) return ''
     const b = run.lesson.blocks[space.focus]
     return b
-      ? `<div class="row focus-tag">${chip('围绕 · ' + (b.title || '第 ' + (space.focus + 1) + ' 段'))}${cmd('unfocus', '取消引用', 'plain')}</div>`
+      ? `<div class="row focus-tag">${chip('围绕 · ' + Classroom.blockLabel(b))}${cmd('unfocus', '取消引用', 'plain')}</div>`
       : ''
+  }
+  function lessonPreferences(space) {
+    const inherited = !space.id && space.mode !== 'experiment' ? data.planner?.profile?.preferences : ''
+    return String(space.preferences ?? inherited ?? '')
+      .trim()
+      .slice(0, 30000)
+  }
+  function nextSlot() {
+    if (typeof Planner.learnSlot !== 'function') return
+    const today = localDay()
+    const now = new Date()
+    const time = [now.getHours(), now.getMinutes()].map((v) => String(v).padStart(2, '0')).join(':')
+    const days = [...(data.planner?.days || [])]
+      .filter((d) => d.date >= today)
+      .sort((a, b) => a.date.localeCompare(b.date))
+    let delayed
+    for (const { date, slots } of days) {
+      for (const slot of slots) {
+        if (Cadence.completion(slot.feedback).closed) continue
+        if (date === today && slot.end <= time) {
+          delayed = { date, slot }
+          continue
+        }
+        if (date > today && delayed) return delayed
+        return { date, slot }
+      }
+    }
+    return delayed
+  }
+  function lessonForSlot(date, slotId) {
+    if (!date || !slotId) return
+    return sorted().find(
+      (s) => s.mode !== 'experiment' && s.slotId === slotId && s.planDate === date && active(s),
+    )
+  }
+  function slotCard(space) {
+    if (space.question || space.course || space.chapter || space.selection.length) return ''
+    const next = nextSlot()
+    if (!next) return ''
+    const { date, slot } = next
+    const resume = lessonForSlot(date, slot.id)
+    return `<section class="card upcoming-lesson"><div>
+      <div class="upcoming-time">${ico('calendar')}${esc(date === localDay() ? '今天' : date)}　${esc(slot.start + '–' + slot.end)}</div>
+      <h2>${esc(slot.title)}</h2>
+      <p class="sub">${esc([slot.course, slot.chapter].filter(Boolean).join(' · '))}</p></div>
+      <button type="button" class="btn primary" data-room="planned" data-date="${esc(date)}" data-slot="${esc(slot.id)}">${resume ? '继续上课' : '按计划上课'}　→</button>
+    </section>`
+  }
+  function launchText(space) {
+    return (space.id ? '发送追问' : space.mode === 'experiment' ? '生成交互实验' : '开始上课') + '　→'
   }
   function composer(space) {
     const follow = !!space.id,
-      experiment = space.mode === 'experiment'
+      experiment = space.mode === 'experiment',
+      planned = !follow && !!(space.course || space.chapter || space.slotId),
+      pref = lessonPreferences(space)
     const earlier = sorted().filter((prev) => prev.id !== space.id)
+    const label = follow ? '追问或补充资料' : experiment ? '实验要求' : planned ? '本节学习目标' : '学习内容'
+    const hint = follow
+      ? '写下卡住的地方，或根据这次作答继续学习。'
+      : experiment
+        ? '描述想验证的现象，或上传实验任务书。'
+        : '直接上传讲义就能上课。也可以写课程、章节或想解决的问题。'
     return `<section class="card composer" id="composer">
-   ${follow ? '<h2>继续研习</h2>' : ''}
    <form id="design" autocomplete="off">
     ${focus(space)}
-    <label class="ask-label">${follow ? '接下来想怎么学？' : experiment ? '想做什么实验？' : '你想弄懂什么？'}
-    <textarea rows="${follow ? 3 : 5}" maxlength="2400" id="demand" name="question" placeholder="${follow ? '可以调整图形、指定新的参数、要求另一种推导，或让老师根据刚才的作答出题。' : experiment ? '用自己的话描述想验证的现象、需要调节的量，或直接上传实验要求。' : '告诉我你想解决的问题，或直接上传一页讲义、题目或笔记。'}">${esc(space.question)}</textarea></label>
-    ${Sources.panel(space)}<small class="source-help">可拖入 PDF、课件、表格、照片或粘贴截图。点资料名可以选择原文和附图范围。</small>
-    <details class="preferences" ${space.profile || space.prior ? 'open' : ''}><summary>学习基础与资料范围</summary>
-    <label>目前的基础、目标与偏好<textarea name="profile" maxlength="500" rows="2" placeholder="说说你已有的基础，或希望怎样讲解。">${esc(space.profile)}</textarea></label>
-    ${!follow ? `<label class="tick"><input name="keep-profile" type="checkbox" ${data.rememberProfile ? 'checked' : ''}>作为以后新研习的学习基础，仅保存在此浏览器</label>` : ''}
-    ${earlier.length ? `<label>额外参考哪次研习的学习记录？<select name="prior"><option value="">仅使用当前研习</option>${earlier.map((p) => `<option value="${p.id}" ${space.prior === p.id ? 'selected' : ''}>${esc(cut(p.title, 58))} · ${esc(cardDate(p))}</option>`).join('')}</select></label><small>可带入所选主题的学习摘要、总结、最近作答、错因和实验预测方向。发送前可预览，不会读取该主题的其他原始附件。</small>` : ''}
-    <div class="settings-row"><label>材料处理<select name="scope"><option value="auto">按问题检索相关片段</option><option value="full" ${space.scope === 'full' ? 'selected' : ''}>全部选中页的文字</option></select></label>
-     ${follow ? `<label class="tick"><input type="checkbox" name="context" ${space.context !== false ? 'checked' : ''}>参考本次研习的实验、追问与作答记录</label>` : ''}
-     <label>云端输出上限<select name="limit">${[3000, 6000, 10000, 16000].map((n) => `<option value="${n}" ${n === (space.limit || 6000) ? 'selected' : ''}>${n} tokens</option>`).join('')}</select></label>
-    </div></details>
+    <label class="ask-label">${label}
+    <textarea rows="${planned ? 2 : 3}" maxlength="2400" id="demand" name="question" placeholder="${hint}">${esc(space.question)}</textarea></label>
+    ${Sources.panel(space)}<small class="source-help">可以拖入讲义、课件、表格或照片，也可以粘贴截图。</small>
+    ${
+      experiment
+        ? ''
+        : `<label class="inline-choice">
+      <input type="checkbox" role="switch" name="inlineExperiments" id="inline-experiments" ${data.inlineExperiments !== false ? 'checked' : ''}>
+      <span>课中互动实验<small>适合演示时，直接在讲解里调参数、看变化。</small></span>
+    </label>`
+    }
+    <details class="preferences"><summary>${pref ? '已沿用学习偏好 · 查看或修改' : '学习基础与偏好'}</summary>
+    <label>基础和目标<textarea name="profile" maxlength="500" rows="2" placeholder="说说你已有的基础，或希望怎样讲解。">${esc(space.profile)}</textarea></label>
+    ${pref || space.preferences != null ? `<label>授课偏好（只修改这次研习）<textarea name="preferences" maxlength="30000" rows="3">${esc(pref)}</textarea></label>` : ''}
+    ${!follow && !planned ? `<label class="tick"><input name="keep-profile" type="checkbox" ${data.rememberProfile ? 'checked' : ''}>记住基础和目标，用于以后新建的研习</label>` : ''}
+    ${earlier.length ? `<label>参考其他研习的摘要与作答<select name="prior"><option value="">仅使用当前研习</option>${earlier.map((p) => `<option value="${p.id}" ${space.prior === p.id ? 'selected' : ''}>${esc(cut(p.title, 58))} · ${esc(cardDate(p))}</option>`).join('')}</select></label>` : ''}
+    ${follow ? `<label class="tick"><input type="checkbox" name="context" ${space.context !== false ? 'checked' : ''}>参考这次研习的实验、追问与作答</label>` : ''}
+    </details>
     <div class="model-row"><div class="actions"><select aria-label="教学模型" name="model">${ModelClient.options.map(([key, label]) => `<option value="${key}" ${data.model === key ? 'selected' : ''}>${label}</option>`).join('')}</select>
     ${cmd('connect', 'API 设置', 'plain', 'settings')}</div>
-    <div class="actions">${cmd('preview', '发送预览', 'plain')}<button class="btn primary launch" type="submit">${follow ? '生成下一步' : experiment ? '生成交互实验' : '开始研习'}　→</button></div></div>
+    <div class="actions">${cmd('preview', '查看发送内容', 'plain')}<button class="btn primary launch" type="submit">${launchText(space)}</button></div></div>
     <div id="model-status" class="sub"></div><div id="studio-error" role="alert"></div>
    </form>
   </section>`
@@ -15841,8 +19367,9 @@ const Studio = (() => {
     const origin = space.planDate ? '#today/' + space.planDate : '#studio'
     const previous = lab ? sorted().filter((s) => s.mode === 'experiment') : []
     return `<div class="inquiry">
-   ${title(lab ? '交互仿真' : '开始研习', lab ? '描述问题或上传任务书。DeepSeek 设计实验，浏览器实时计算参数变化。' : '围绕自己的问题和资料学习，随时可以追问。', space.planDate ? '<a class="btn" href="' + esc(origin) + '">返回当日计划</a>' : '')}
+   ${title(lab ? '交互仿真' : '开始研习', lab ? '描述问题或上传任务书。DeepSeek 设计实验，浏览器实时计算参数变化。' : space.course ? '根据课时目标和学习偏好，完整讲完这一节。' : '按计划上课，也可以直接用自己的资料开始。', space.planDate ? '<a class="btn" href="' + esc(origin) + '">返回当日计划</a>' : '')}
    ${space.course ? '<p class="inquiry-origin">' + ico('book') + esc([space.course, space.chapter].filter(Boolean).join(' · ')) + '</p>' : ''}
+   ${lab ? '' : slotCard(space)}
    ${composer(space)}<div id="live"></div>
    ${space.drafts?.length ? '<div class="actions draft-actions"><button class="btn plain" type="button" data-room="draft">找回之前的输入（' + space.drafts.length + '）</button></div>' : ''}
    ${previous.length ? '<div class="row sectionHead"><h2>我的实验</h2></div><div class="grid tiles">' + previous.map(roomCard).join('') + '</div>' : ''}
@@ -15857,6 +19384,10 @@ const Studio = (() => {
         `<a class="btn primary" href="#study">${ico('plus')}新建研习</a>`,
       ) +
       tools +
+      (!archived &&
+      (data.labComposer?.question || data.labComposer?.selection?.length || data.labComposer?.drafts?.length)
+        ? '<p><a href="#sim">继续旧版实验草稿</a></p>'
+        : '') +
       (archived && !sorted(true).length
         ? '<p class="sub">没有归档内容。归档的研习保留作答和资料，移出当前复习队列。</p>'
         : listRooms(Infinity, archived)) +
@@ -15874,20 +19405,26 @@ const Studio = (() => {
       persist()
     }
     const slot = Reflection.find(data.planner, s)
+    const sheetCount = globalThis.AtlasView?.roomSheet?.(s, slot)?.items.length || 0
+    const original =
+      Number.isInteger(r.focus) &&
+      s.runs.find((v) => v.id === r.parent && v.lesson.blocks[r.focus]?.kind === 'check')
     const writeBack = slot ? cmd('reflect', '记到当天计划', 'plain', 'calendar') : ''
     const steps = r.lesson.blocks.map(
       (b, i) =>
-        `<button class="outline-item" data-room="jump/${i}"><span>${String(i + 1).padStart(2, '0')}</span>${esc(b.title || cut(b.text || b.task, 28) || '研习内容')}${r.ui[i]?.marked ? '　★' : ''}</button>`,
+        `<button class="outline-item" data-room="jump/${i}"><span>${String(i + 1).padStart(2, '0')}</span>${esc(Classroom.blockLabel(b))}${r.ui[i]?.marked ? '　★' : ''}</button>`,
     )
     return `<div id="room" data-space="${s.id}" data-run="${r.id}">
-    <div class="row room-header"><div class="actions"><a class="btn plain" href="#studio">我的研习</a><span class="sub"> / </span><strong>${esc(cut(s.title, 46))}</strong></div><div class="actions">${cmd('rename', '改名', 'plain')}${cmd('archive', s.archived ? '恢复研习' : '归档', 'plain')}${s.archived ? cmd('discard', '删除', 'danger') : ''}${cmd('export', '导出讲义')}${cmd('follow', '继续提问', 'primary')}</div></div>
+    <div class="row room-header"><div class="actions"><a class="btn plain" href="#studio">我的研习</a>${s.title === r.lesson.title && r.wholeLesson ? '' : `<span class="sub"> / </span><strong>${esc(cut(s.title, 46))}</strong>`}</div><div class="actions">${cmd('rename', '改名', 'plain')}${cmd('archive', s.archived ? '恢复研习' : '归档', 'plain')}${s.archived ? cmd('discard', '删除', 'danger') : ''}${cmd('export', '导出讲义')}${cmd('follow', '课后追问', 'primary')}</div></div>
     ${s.planDate ? `<div class="actions return-slot"><a class="btn plain return-day" href="#today/${esc(s.planDate)}${slot ? '/' + slot.id : ''}">← 返回 ${esc(s.planDate)} ${slot ? slot.start + '–' + slot.end : ''} 的计划</a>${writeBack}</div>` : ''}<div class="room-grid"><div class="room-body">
-    <div class="question-record"><span class="sub">我的问题 · ${esc(stamp(r.at))}</span><div class="note">${esc(r.question)}</div></div>
-    ${Classroom.render(r)}
+    ${r.wholeLesson ? `<details class="lesson-target"><summary>本节目标 · ${esc(stamp(r.at))}</summary><div class="note">${esc(r.question)}</div></details>` : `<div class="question-record"><span class="sub">我的问题 · ${esc(stamp(r.at))}</span><div class="note">${esc(r.question)}</div></div>`}
+    ${Classroom.render(r, true, sheetCount)}
+    ${original ? `<section class="card return-exercise"><h2>回到这道题</h2><p>${esc(cut(original.lesson.blocks[r.focus].task, 240))}</p><div class="actions"><a class="btn primary" href="${to(s, original)}" data-unit="${r.focus}">回原题修改作答</a><a class="btn" href="#review">复习与订正</a></div></section>` : ''}
     ${r.lesson.missing?.length ? cmd('complete', '继续补充' + r.lesson.missing.join('、'), 'primary') : ''}
-    <section class="card run-meta"><h2>本轮资料与依据</h2>
-    <div class="ref-list">${r.sources.map((x) => `<button type="button" class="btn" data-room="source/${esc(x.id)}">${esc(x.id + ' · ' + x.label)}${x.image ? ' · 图' : ''}</button>`).join('') || '<p class="sub">本轮仅依据你的提问和已选的学习上下文。</p>'}</div>
-    <p class="sub">${esc(modelName(r.metadata.model))} · 输入 ${esc(r.metadata.usage.input)}，输出 ${esc(r.metadata.usage.output)} tokens · ${r.metadata.cny ? '估计费用 ¥' + Number(r.metadata.cny).toFixed(5) : '历史记录'}。请对照原文核查模型的推导、公式和假设。</p>
+    <section class="card run-meta"><h2>课后小结</h2>
+    <details><summary>查看本次引用的资料${r.sources.length ? '（' + r.sources.length + '）' : ''}</summary>
+    <div class="ref-list">${r.sources.map((x) => `<button type="button" class="btn" data-room="source/${esc(x.id)}">${esc(x.id + ' · ' + x.label)}${x.image ? ' · 图' : ''}</button>`).join('') || '<p class="sub">本次依据你的学习目标和已选记录。</p>'}</div>
+    <p class="sub">${esc(modelName(r.metadata.model))} · ${r.metadata.cny ? (r.metadata.requests === 2 ? '含一次修正，合计约 ¥' : '估计费用 ¥') + Number(r.metadata.cny).toFixed(5) : '历史记录'}。请对照原文核查推导、公式和假设。</p></details>
     <details><summary>本轮参考的学习记录</summary><p class="note">${esc(r.memory || '未引用之前的记录')}</p></details>
     <label>我的总结<textarea id="room-note" rows="2" maxlength="4000" placeholder="试着不看推导，写下自己理解的关键点。">${esc(r.note || '')}</textarea></label>${writeBack}${r.noteCopies?.length ? `<details class="note-copies"><summary>其他设备的笔记（${r.noteCopies.length}）</summary>${r.noteCopies.map((v) => '<p class="note">' + esc(v) + '</p>').join('')}</details>` : ''}</section>
     ${r.lesson.next?.length ? `<section class="card paths"><h2>根据本轮内容继续探索</h2>${r.lesson.next.map((t, i) => `<button class="course line" data-room="next/${i}"><strong>${esc(t.title)}</strong><span class="sub">${esc(t.prompt)}</span></button>`).join('')}</section>` : ''}
@@ -15909,7 +19446,7 @@ const Studio = (() => {
       .slice(0, 2)
       .map(
         (a) =>
-          `<a class="course line" href="${to(a.s, a.r)}" data-unit="${a.i}">${esc(a.b.title || a.b.task)}</a>`,
+          `<a class="course line" href="${to(a.s, a.r)}" data-unit="${a.i}">${esc(Classroom.blockLabel(a.b))}</a>`,
       )
       .join('')}</section>`
   }
@@ -15930,20 +19467,28 @@ const Studio = (() => {
     const rows = activity()
       .filter((a) => a.answer || a.ui.marked || a.ui.shots?.length)
       .sort((a, b) => (a.ui.next || 'zz').localeCompare(b.ui.next || 'zz'))
+    const pending = (a) => a.answer?.ok === null && !a.answer.self
+    const pendingCount = rows.filter(pending).length
+    const related = (s, r, i) => {
+      const follow = s.runs.findLast((t) => t.parent === r.id && t.focus === i)
+      return follow ? `<a class="btn" href="${to(s, follow)}" data-review-follow>查看这题的追问</a>` : ''
+    }
     const subset = rows.filter((a) =>
       filter === 'errors'
         ? Learning.need(a.answer)
-        : filter === 'star'
-          ? a.ui.marked
-          : filter === 'experiment'
-            ? a.ui.shots?.length
-            : filter === 'due'
-              ? a.ui.next <= localDay()
-              : true,
+        : filter === 'pending'
+          ? pending(a)
+          : filter === 'star'
+            ? a.ui.marked
+            : filter === 'experiment'
+              ? a.ui.shots?.length
+              : filter === 'due'
+                ? a.ui.next <= localDay()
+                : true,
     )
     return (
-      title('研习复习', '回到原来的问题、资料和实验参数，独立检验理解。') +
-      `<div class="tabs">${[['all', '全部记录'], ['due', '到期复习'], ['errors', '待订正'], ...(rows.some((x) => x.ui.shots?.length) ? [['experiment', '实验复盘']] : []), ['star', '收藏']].map(([k, v]) => `<a class="btn ${filter === k ? 'selected' : ''}" href="#review/${k}">${v}</a>`).join('')}</div>
+      title('复习与订正', '回到原来的问题、资料和实验参数，独立检验理解。') +
+      `<div class="tabs">${[['all', '全部记录'], ['due', '到期复习'], ['errors', '待订正'], ...(pendingCount || filter === 'pending' ? [['pending', '待自评 ' + pendingCount]] : []), ...(rows.some((x) => x.ui.shots?.length) ? [['experiment', '实验复盘']] : []), ['star', '收藏']].map(([k, v]) => `<a class="btn ${filter === k ? 'selected' : ''}" href="#review/${k}">${v}</a>`).join('')}</div>
   <div class="grid tiles">${
     subset
       .map(
@@ -15954,9 +19499,9 @@ const Studio = (() => {
           i,
           ui,
           answer,
-        }) => `<div class="card"><div class="row">${chip(s.title)}<small>${ui.marked ? '★ ' : ''}${esc(ui.next || '')}</small></div><h2>${esc(b.title)}</h2>
-   ${Classroom.prose(b.task || cut(b.text, 180))}${ui.shots?.length ? labSummary(ui) : ''}${answer ? `<p class="sub">${esc(Learning.status(answer))} · 作答 ${ui.attempts.length} 次</p>` : ''}
-   <div class="actions"><a class="btn" href="${to(s, r)}" data-unit="${i}">${ui.shots?.length ? '回到实验' : '回到原文'}</a>${answer ? `<a class="btn primary" href="${to(s, r)}" data-unit="${i}" data-again>重练</a>` : ''}</div></div>`,
+        }) => `<div class="card"><div class="row">${chip(s.title)}<small>${ui.marked ? '★ ' : ''}${esc(ui.next || '')}</small></div><h2>${esc(Classroom.blockLabel(b))}</h2>
+   ${Classroom.prose(b.task || cut(b.text, 180))}${ui.shots?.length ? labSummary(ui) : ''}${answer ? `<p class="sub">${pending({ answer }) ? '开放题待自评' : esc(Learning.status(answer))} · 作答 ${ui.attempts.length} 次</p>` : ''}
+   <div class="actions"><a class="btn" href="${to(s, r)}" data-unit="${i}">${ui.shots?.length ? '回到实验' : pending({ answer }) ? '回到作答' : '回到原文'}</a>${related(s, r, i)}${answer ? `<a class="btn primary" href="${to(s, r)}" data-unit="${i}" data-again>重练</a>` : ''}</div></div>`,
       )
       .join('') || '<div class="card"><p>这里还没有对应记录。</p><a href="#study">带着问题开始研习</a></div>'
   }</div>`
@@ -15966,32 +19511,42 @@ const Studio = (() => {
   function progress(container) {
     const status = $('#model-status', container)
     if (!status) return
-    status.textContent = '发送前可以核对材料、学习记录和费用。'
+    status.textContent = '发送内容可随时查看。'
     ModelClient.session()
       .then((s) => {
         status.textContent = s.connected
-          ? '本次会话可用 ¥' + Math.max(0, s.limit - s.spent - s.reserved).toFixed(4) + ' · 每次发送前确认'
-          : '尚未设置 DeepSeek 密钥。资料先保存在本机，发送前可预览。'
+          ? '已连接 DeepSeek · 按实际用量计费' +
+            (!current()?.id && current()?.mode !== 'experiment'
+              ? '。整节课未通过核验时，最多再调用一次修正。'
+              : '')
+          : '资料先保存在本机，首次上课时连接自己的 DeepSeek 账户。'
       })
       .catch(() => {
-        status.textContent = ModelClient.web ? '请用新版系统浏览器重新打开。' : '请用理工研习室启动器重新打开。'
+        status.textContent = ModelClient.web
+          ? '请用新版系统浏览器重新打开。'
+          : '请用理工研习室启动器重新打开。'
       })
   }
   async function connect(resume) {
+    const hash = location.hash
     const s = await ModelClient.session()
+    if (hash !== location.hash) return
+    const after = resume ? '保存并生成' : s.connected ? '替换临时密钥' : '暂存密钥'
     modal(
-      'DeepSeek 设置',
+      '连接 DeepSeek',
       `<form id="provider" autocomplete="off">
-    <p class="sub">DeepSeek 使用你自己的 API 账户计费。${ModelClient.web ? '密钥只暂存在当前页面内存里，最多两小时，刷新或关闭页面会清除。确认发送时，浏览器直接连接 api.deepseek.com，密钥不会上传到 GitHub。请在自己信任的设备上使用。' : '密钥只在本机服务内存中保留两小时，不写入文件、学习记录或备份。'}</p>
-    ${s.connected ? `<div class="result">本机已保存临时密钥，${esc(new Date(s.expires).toLocaleTimeString('zh-CN'))} 到期。<br>本次预算 ¥${s.limit} · 已调用 ${s.requests} 次 · 按用量估计 ¥${s.spent.toFixed(5)} · 预留 ¥${s.reserved.toFixed(5)}</div>` : ''}
+    <p>生成时会把本次输入、选中的资料（含图片）、偏好和相关学习记录发送给 DeepSeek，费用由你的 API 账户承担。请先检查资料中的隐私信息，图片不会自动遮挡。</p>
+    <p class="sub">${ModelClient.web ? '密钥只暂存在本页内存，刷新或关闭页面会清除。浏览器直连 api.deepseek.com，不把密钥上传到 GitHub。' : '密钥只暂存在本机服务内存，不写入文件、学习记录或备份。'}最长保留两小时。</p>
+    ${s.connected ? `<div class="result">已连接 · ${esc(new Date(s.expires).toLocaleTimeString('zh-CN'))} 到期。已调用 ${s.requests} 次 · 估计费用 ¥${s.spent.toFixed(5)}</div>` : ''}
     <label>模型<select name="model">${ModelClient.options.map(([m, label]) => `<option value="${m}" ${data.model === m ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
     <label>DeepSeek API Key<input id="provider-secret" type="password" autocapitalize="off" autocorrect="off" autocomplete="off" required spellcheck="false" placeholder="sk-…"></label>
-    <label>本次会话预算上限（元）<input type="number" inputmode="decimal" min=".01" step=".01" max="100" name="cap" value="1.00" required></label>
-    <p class="sub">保存不会调用 API。每次发送给 DeepSeek 都要先查看预览并确认。估算以高峰时段未命中缓存价格为依据，实际金额以 <a href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noopener noreferrer">官方计价</a> 及服务商实际账单为准。</p>
-    <div class="actions"><button class="btn primary">${s.connected ? '替换临时密钥' : ModelClient.web ? '仅在本页暂存' : '仅本机暂存'}</button>${s.connected ? '<button type="button" class="btn" id="disconnect">清除临时密钥</button>' : ''}</div>
+    <p class="sub">${resume ? '点击“保存并生成”将立即继续这次请求。' : '本次只保存设置。'}以后点击上课、追问或生成即同意发送并计费。整节课未通过核验时，最多再调用一次修正，两次都按实际用量计费。费用以 <a href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noopener noreferrer">DeepSeek 账单</a> 为准。</p>
+    <div class="actions"><button class="btn primary">${after}</button>${s.connected ? '<button type="button" class="btn" id="disconnect">清除临时密钥</button>' : ''}</div>
     <p class="danger" id="provider-error" role="alert"></p></form>`,
     )
     const secret = $('#provider-secret')
+    const form = $('#provider')
+    const here = () => hash === location.hash && $('#dialog').open && form.isConnected
     $('#dialog').addEventListener(
       'close',
       () => {
@@ -15999,31 +19554,42 @@ const Studio = (() => {
       },
       { once: true },
     )
-    $('#provider').onsubmit = async (e) => {
+    form.onsubmit = async (e) => {
       e.preventDefault()
       e.stopPropagation()
-      const f = e.target,
-        key = secret.value.trim()
+      if (!here() || form.inert) return
+      const key = secret.value.trim()
       secret.value = ''
+      form.inert = true
       try {
-        await ModelClient.session('connect', key, +f.elements.cap.value)
-        data.model = f.elements.model.value
+        await ModelClient.session('connect', key, 'usage')
+        if (!here()) return
+        data.model = form.elements.model.value
         close()
         persist()
         render()
         if (typeof resume === 'function') await resume()
-        else if (resume) await prepare(true)
+        else if (resume) await beginLesson()
         else toast('已暂存。尚未发起付费请求。')
       } catch (err) {
-        if ($('#provider-error')) $('#provider-error').textContent = err.message
+        if (here()) {
+          form.inert = false
+          $('#provider-error').textContent = err.message
+          secret.focus()
+        } else toast(err.message)
       }
     }
     if ($('#disconnect'))
       $('#disconnect').onclick = async () => {
-        await ModelClient.session('disconnect')
-        close()
-        render()
-        toast('已清除本次会话密钥。')
+        try {
+          await ModelClient.session('disconnect')
+          if (!here()) return
+          close()
+          render()
+          toast('已清除本次会话密钥。')
+        } catch (err) {
+          if (here()) $('#provider-error').textContent = err.message
+        }
       }
   }
   function buildMemory(s) {
@@ -16140,9 +19706,48 @@ const Studio = (() => {
     box.className = message ? 'result retry' : ''
     if (message) box.scrollIntoView({ block: 'nearest' })
   }
-  async function prepare(force = false) {
+  function lessonQuestion(space) {
+    const own = space.question.trim()
+    if (own) return own
+    if (space.id && space.context !== false)
+      return '请依据刚才的作答、推导、实验和笔记，讲清尚未掌握的关键点，针对当前困难带我巩固。'
+    if (space.mode === 'experiment' && space.selection.length)
+      return '请从我选中的资料识别实验目标、已知条件和需要操作的量，创建可以调节参数、计算并验证结果的交互实验。材料不足时指出缺口。'
+    const subject = [space.course, space.chapter].filter(Boolean).join(' · ')
+    if (subject || space.selection.length)
+      return (
+        '请结合学习基础和目标，根据' +
+        (space.selection.length ? '我选中的资料' : '课程主题') +
+        '完整讲授' +
+        (subject ? '《' + subject + '》' : '这一课') +
+        '，先解释这节课要解决的问题。'
+      )
+    return ''
+  }
+  function lessonSources(space) {
+    const planner = data.planner
+    const day = space.planDate && planner.days.find((d) => d.date === space.planDate)
+    const slot = day && day.slots.find((v) => v.id === space.slotId)
+    const catalog = (slot && planner.catalogs.find((c) => c.id === slot.catalog)) || planner
+    const course = catalog.courses.find((c) => c.name === space.course)
+    const chapter = course?.chapters.find((v) => v.title === space.chapter)
+    const ids = new Set(slot?.refs?.length ? slot.refs : chapter?.refs || [])
+    const refs = catalog.sources.filter((s) => s.role !== 'schedule' && ids.has(s.id))
+    return { purpose: 'lesson', chapter: space.chapter, refs }
+  }
+  async function beginLesson() {
+    const space = current()
+    if (!space || space.id) return
+    return prepare(false)
+  }
+  function reconnect(space, single = false) {
+    const parent = active(space)?.id
+    return connect(() => current() === space && active(space)?.id === parent && prepare(false, single))
+  }
+  async function prepare(preview = false, single = false) {
     if (locked) return complain('页面已停止写入，请先保存副本并刷新。')
     if (Planner.busy()) return complain('计划正在生成，请等待完成。')
+    if (preparing) return
     if (running) {
       if (running.space === current()) $('#live')?.scrollIntoView({ block: 'start' })
       else toast('上一份研习仍在生成，完成后会自动保存。')
@@ -16151,32 +19756,48 @@ const Studio = (() => {
     flush()
     const form = $('#design'),
       space = current()
-    if (!form || !form.reportValidity()) return
-    if (form.dataset.parsing) return complain('正在解析资料。请等待本机读取完成。')
-    const question =
-      space.question.trim() ||
-      (space.selection.length
-        ? space.mode === 'experiment'
-          ? '请从我选中的资料识别实验目标、已知条件和需要操作的量，创建可以调节参数、计算并验证结果的交互实验。材料不足时指出缺口。'
-          : '请根据我选中的资料，结合我的学习基础，找出关键问题并带我理解和独立练习。'
-        : '')
-    if (!question) return complain('请先写下希望解决的具体问题。')
+    if (!space || !form || !form.reportValidity()) return
+    if (!space.id && space.mode !== 'experiment') {
+      const saved = lessonForSlot(space.planDate, space.slotId)
+      if (saved) return navigate('studio/' + saved.id + '/' + active(saved).id)
+    }
+    if (form.dataset.parsing) return complain('正在读取资料，请稍候。')
+    const question = lessonQuestion(space)
+    if (!question)
+      return complain(
+        space.mode === 'experiment'
+          ? '请先写下实验要求，或上传实验任务书。'
+          : '上传资料、选择课程或写下学习内容即可开始。',
+      )
     const model = data.model
+    const stillHere = () => form.isConnected && current() === space && model === data.model
     complain('')
     const go = $('.launch', form)
     go.disabled = true
     go.textContent = '整理资料中…'
+    form.inert = true
+    preparing = space
     try {
       const connected = (await ModelClient.session()).connected
-      const m = await Sources.collect(space, question)
+      if (!stillHere()) return
+      if (!connected && !preview) return await reconnect(space, single)
+      const pref = lessonPreferences(space)
+      const profile = [space.profile, pref && !space.profile.includes(pref) ? pref : '']
+        .filter(Boolean)
+        .join('\n')
+      const m = await Sources.collect(space, question, { ...lessonSources(space), preferences: profile })
+      if (!stillHere()) return
       if (m.images.length && model === 'deepseek-v4-pro')
-        throw Error('Pro 不支持图片。请切换到 Flash 或取消附图。')
-      if (!form.isConnected || current() !== space || model !== data.model) return
+        throw Error('本课有图片，Pro 只能阅读文字。请在模型选择里切换到 Flash 后再开始。')
+      const isExperiment = space.mode === 'experiment'
+      const wholeLesson = !space.id && !isExperiment
       let request = {
-        kind: space.mode === 'experiment' ? 'experiment' : 'lesson',
+        kind: isExperiment ? 'experiment' : 'lesson',
+        wholeLesson,
+        inlineExperiments: isExperiment || data.inlineExperiments !== false,
         model,
         question,
-        profile: space.profile,
+        profile,
         memory: buildMemory(space),
         sources: m.sources.map(({ id, label, text, image }) => ({
           id,
@@ -16185,40 +19806,41 @@ const Studio = (() => {
           ...(image ? { image: true } : {}),
         })),
         images: m.images,
-        maxTokens: space.limit || 6000,
+        maxTokens: wholeLesson || isExperiment ? 32768 : 16000,
       }
-      {
-        const filtered = Outbound.filter(request)
-        if (filtered.count) {
-          request = filtered.request
-          m.sources = m.sources.map((s, i) => ({ ...s, ...request.sources[i] }))
-          ;(m.warnings ??= []).push(
-            '部分文字含疑似密钥或口令。已在本次发送内容中隐藏，请检查下方预览。原始资料仍在本机，导出备份时请妥善保管。',
-          )
-        }
-        if (m.images.length) (m.warnings ??= []).push('请检查每张附图中的个人信息和凭据，图片不会自动遮挡。')
+      const filtered = Outbound.filter(request)
+      if (filtered.count) {
+        request = filtered.request
+        m.sources = m.sources.map((s, i) => ({ ...s, ...request.sources[i] }))
+        ;(m.warnings ??= []).push(
+          '部分文字含疑似密钥或口令。本次发送已隐藏这些文字，请检查后再发送。原始资料仍在本机。',
+        )
       }
-      const job = { space, request, m, parent: active(space)?.id || null, focus: space.focus }
-
+      const masked = filtered.count || m.warnings?.some((w) => /疑似密钥|凭据|口令/.test(w))
+      const job = { space, request, m, parent: active(space)?.id || null, focus: space.focus, pref, single }
       const q = connected ? await ModelClient.quote(request) : null
-      if (!form.isConnected || current() !== space) return
-      confirmPreview(job, q)
-      return
+      if (!stillHere()) return
+      if (preview || masked || !q || !enoughForRequest(q)) return confirmPreview(job, q)
+      return start({ ...job, ticket: q.ticket })
     } catch (err) {
       if (form.isConnected && current() === space) complain(err.message)
       else toast(err.message)
     } finally {
+      preparing = null
       go.disabled = false
-      go.textContent = space.id
-        ? '生成下一步　→'
-        : space.mode === 'experiment'
-          ? '生成交互实验　→'
-          : '开始研习　→'
+      go.textContent = launchText(space)
+      form.inert = running?.space === space
     }
+  }
+  function enoughForRequest(q) {
+    return (
+      (q.available === null && q.session?.limit === null) ||
+      (Number.isFinite(q.available) && q.available >= q.quote.cnyUpper)
+    )
   }
   function confirmPreview(job, quote) {
     const { m, request, space } = job
-    const enough = !quote || quote.available >= quote.quote.cnyUpper
+    const enough = !quote || enoughForRequest(quote)
     const chars = m.sources.reduce((n, p) => n + p.text.length, 0)
     const picked = new Set(m.sources.map((x) => x.sourceId))
     const omitted = space.selection.filter((x) => !picked.has(x.id))
@@ -16227,22 +19849,25 @@ const Studio = (() => {
       `<section class="send-preview">
     <h3>${esc(modelName(request.model))}　· api.deepseek.com</h3>
     <p>确认后会将下方内容与教学指令一起发送给 DeepSeek。文件保存在本机，只附上列出的文字和图片。</p>
-    <div class="result">${m.full ? '选中页全文' : '按问题检索的片段'} · ${chars} 字 / 材料共 ${m.size} 字 · ${m.images.length} 张图片
-    ${quote ? `<br>本次预留 ¥${quote.quote.cnyUpper.toFixed(5)} · 可用 ¥${quote.available.toFixed(5)}<p class="sub">保守估算按未缓存输入与最大 ${request.maxTokens} 输出 tokens 计算。仅一次请求，不自动重试。</p>` : '<p class="sub">设置自己的 DeepSeek 密钥后可查看本次预估费用。</p>'}</div>
-    ${!enough ? '<p class="danger">剩余预算不足。请缩小资料范围或降低本轮输出上限。</p>' : ''}
+    <div class="result">${m.full ? '所选资料' : '本次采用的片段'} · ${chars} 字 · ${m.images.length} 张图片
+    ${quote ? `<br>本次费用最多按 ¥${quote.quote.cnyUpper.toFixed(5)} 预留，按实际用量结算。` : '<p class="sub">尚未连接。查看内容不会产生费用。</p>'}</div>
+    ${!enough ? '<p class="danger">本次会话可用金额不足。请检查用量或减少本次使用的资料。</p>' : ''}
     ${m.warnings?.map((t) => `<p class="src-warning">${esc(t)}</p>`).join('') || ''}
     ${omitted.length ? `<p class="danger">未检索到以下资料的匹配片段：${esc(omitted.map((x) => data.docs.find((d) => d.id === x.id)?.title).join('、'))}</p>` : ''}
     <details open><summary>我的问题与学习基础</summary><p class="note">${esc(request.question + '\n' + request.profile)}</p></details>
     ${quote?.evidence ? `<details><summary>本机表格识别与数值依据</summary><pre class="source-text">${esc(quote.evidence)}</pre></details>` : ''}
     ${request.memory ? `<details><summary>历史与当前实验 · ${request.memory.length} 字</summary><pre class="source-text">${esc(request.memory)}</pre></details>` : ''}
     ${m.sources.map((p, i) => `<details ${i === 0 || p.image ? 'open' : ''}><summary>${esc(p.id + ' · ' + p.label)} ${p.image ? '附图' : p.text.length + ' 字'}</summary>${p.image ? `<img src="${m.images[m.sources.slice(0, i).filter((x) => x.image).length]}" alt="${esc(p.label)}">` : `<pre class="source-text">${esc(p.text)}</pre>`}</details>`).join('')}
-    <div class="actions"> <button class="btn primary" id="confirm-gen">${!quote ? '设置 DeepSeek 并查看费用' : enough ? '确认付费并发送一次' : '管理会话预算'}</button>${button('返回修改', 'close')}</div></section>`,
+    <div class="actions"><button class="btn primary" id="confirm-gen">${!quote ? '连接并生成' : enough ? '确认付费并发送一次' : '查看 API 用量'}</button>${button('返回修改', 'close')}</div></section>`,
     )
-    $('#confirm-gen').onclick = async () => {
+    $('#confirm-gen').onclick = async (event) => {
+      if (event.currentTarget.disabled) return
+      event.currentTarget.disabled = true
       close()
       try {
-        if (!quote || !enough) await connect(true)
-        else await start({ ...job, ticket: quote.ticket })
+        if (!quote) await reconnect(space, true)
+        else if (!enough) await connect(false)
+        else await start({ ...job, ticket: quote.ticket, single: true })
       } catch (e) {
         complain(e.message)
       }
@@ -16272,8 +19897,22 @@ const Studio = (() => {
         '<div class="result">另一个版本正在生成，完成后会添加到历程。' + cmd('abort', '停止') + '</div>'
       return
     }
-    panel.innerHTML = `<section class="card generation"><div class="row"><div><h2>${esc(modelName(job.request.model))} 正在生成</h2><div class="sub" id="stream-count" role="status">正在读取资料，请保持标签页打开…</div></div>${cmd('abort', '停止')}</div><div class="meter"><b></b></div><p class="sub">下面是已接收的段落，完成校验后保存为新版本。</p></section><div class="stack lessons"></div>`
+    const coverage = job.m?.sources?.length
+      ? '已选用 ' +
+        job.m.sources.length +
+        ' 段资料' +
+        (job.m.images?.length ? '，含 ' + job.m.images.length + ' 张图' : '') +
+        '。'
+      : ''
+    const status = job.request.wholeLesson
+      ? '正在准备整节课'
+      : job.request.kind === 'experiment'
+        ? '正在设计实验'
+        : '正在整理讲解'
+    panel.innerHTML = `<section class="card generation"><div class="row"><div><h2>${status}</h2><div class="sub" id="stream-count" role="status">${coverage}请保持页面打开…</div></div>${cmd('abort', '停止')}</div><div class="meter"><b></b></div><p class="sub">${esc(modelName(job.request.model))} · 可以先阅读已完成的部分，结束后自动保存。</p></section><div class="stack lessons"></div>`
     form.inert = true
+    if (job.request.wholeLesson && $('#composer')) $('#composer').hidden = true
+    if (job.repairing) repairStatus(job)
     job.partial.forEach((b, i) => addPreview(job, b, i))
   }
   // A first run replaces the draft object before the storage transaction
@@ -16306,22 +19945,168 @@ const Studio = (() => {
     } catch {
       // Keep the in-memory lesson accessible even if a storage operation fails.
     }
-    if (!running && visible(view) && spaceBy(job.space.id) === job.space && job.space.active === runId)
-      navigate('studio/' + job.space.id + '/' + runId)
-    else if (stored) toast('已将新内容保存在“我的研习”。')
+    if (!running && visible(view) && spaceBy(job.space.id) === job.space && job.space.active === runId) {
+      if (job.keepDraft) {
+        render()
+        const panel = $('#live')
+        if (panel) {
+          panel.innerHTML =
+            '<div class="result">已停止修正。<a href="#studio/' +
+            esc(job.space.id) +
+            '/' +
+            esc(runId) +
+            '">查看保留的讲义</a></div>'
+          panel.scrollIntoView({ block: 'nearest' })
+        }
+      } else navigate('studio/' + job.space.id + '/' + runId)
+    } else if (stored) toast('已将新内容保存在“我的研习”。')
     if (!stored) toast('新研习还未保存。请在刷新或关闭前导出当前副本。')
   }
   function generationFailed(job, error) {
     const message = job.controller.signal.aborted
-      ? '已停止。原材料与上一版内容均已保留。' + '中止前的生成可能已计费，用量未确认时仍将预留本轮预算。'
+      ? '已停止。原资料和上次的内容已保留，中止前的用量可能已计费。'
       : error?.message || '研习生成失败。请核对输入后再试。'
     if (!release(job)) return toast(message)
     render()
     complain(message)
   }
+  function repairStatus(job) {
+    if (!visible(job.view) || !job.view.origin) return
+    const heading = $('#live .generation h2')
+    if (heading) heading.textContent = '正在修正本节讲义'
+    const status = $('#stream-count')
+    if (status) status.textContent = job.repairing
+  }
+  function repairAccepted(first, next) {
+    if (next.assessmentIssues?.length || next.missing?.length) return false
+    const had = (l, k) => l.blocks.some((b) => b.kind === k)
+    if (had(first, 'plot') && !had(next, 'plot')) return false
+    if (first.blocks.some((b) => b.refs?.length) && !next.blocks.some((b) => b.refs?.length)) return false
+    return next.blocks.some((b) => b.kind !== 'check')
+  }
+  function combinedUsage(first, second) {
+    if (!second?.usage) return first
+    return {
+      ...first,
+      cny: Math.round(((first.cny || 0) + (second.cny || 0)) * 1e6) / 1e6,
+      usage: {
+        input: first.usage.input + second.usage.input,
+        output: first.usage.output + second.usage.output,
+      },
+      requests: 2,
+    }
+  }
+  // A deliberate one-call preview, a follow-up, or a classroom the student
+  // has left never authorizes another request. Only validated local issues
+  // can trigger a correction, with its own price check and single-use ticket.
+  function canRepair(job) {
+    return (
+      !locked &&
+      !job.controller.signal.aborted &&
+      visible(job.view) &&
+      job.view.origin &&
+      current() === job.space &&
+      running === job &&
+      data.model === job.request.model
+    )
+  }
+  // A corrupt document has no usable first draft. Keep strict JSON parsing
+  // and never resubmit network, authentication, billing or cancellation errors.
+  async function retryDocument(job, error) {
+    const { request, controller } = job
+    if (
+      error.code !== 'lesson_format' ||
+      !error.metadata ||
+      !error.session?.expires ||
+      !request.wholeLesson ||
+      job.single ||
+      request.repairNotes ||
+      !canRepair(job)
+    )
+      throw error
+    const retry = {
+      ...request,
+      repairNotes: [
+        '上次没有完整可读的讲义。精简重复文字，保持必要推导和练习，使用严格 JSON。公式优先用 Unicode，检查所有反斜杠与引号的转义。',
+      ],
+    }
+    const q = await ModelClient.quote(retry)
+    if (!canRepair(job) || error.session.expires !== q.session?.expires || !enoughForRequest(q)) throw error
+    job.repairing = '讲义格式不完整，正在请 DeepSeek 重写一次。两次均按用量计费。'
+    job.partial = []
+    job.preview.ui = {}
+    job.view.panel.querySelector?.('.lessons')?.replaceChildren()
+    repairStatus(job)
+    const next = await ModelClient.generate(retry, q.ticket, controller.signal, () => {})
+    if (controller.signal.aborted) throw Error('已停止重写讲义。')
+    return { ...next, metadata: combinedUsage(error.metadata, next.metadata) }
+  }
+  async function repairLesson(job, first) {
+    const { request, controller } = job
+    const issues = first.lesson.assessmentIssues
+    if (!request.wholeLesson || job.single || request.repairNotes || !Array.isArray(issues) || !issues.length)
+      return first
+    const notes = [
+      ...new Set(
+        issues
+          .filter((s) => typeof s === 'string')
+          .map((s) =>
+            Outbound.redact(s)
+              .replace(/[\u0000-\u001f]+/g, ' ')
+              .trim()
+              .slice(0, 360),
+          )
+          .filter(Boolean),
+      ),
+    ].slice(0, 10)
+    if (!notes.length) return first
+    const eligible = () => canRepair(job)
+    const keep = (reason, metadata) => {
+      if (controller.signal.aborted) job.keepDraft = true
+      first.lesson.warnings.push(reason)
+      return { ...first, metadata: combinedUsage(first.metadata, metadata) }
+    }
+    if (!eligible()) return keep('已保留本次讲义，未额外调用模型。')
+    let submitted = false
+    try {
+      const retry = { ...request, repairNotes: notes }
+      job.repairing = '部分内容未通过核验。正在核对修正费用，可以停止并保留首稿。'
+      repairStatus(job)
+      const q = await ModelClient.quote(retry)
+      if (!eligible() || (first.session?.expires && first.session.expires !== q.session?.expires))
+        return keep('已保留本次讲义，未额外调用模型。')
+      if (!enoughForRequest(q)) return keep('本次会话可用金额不足，已保留首稿，未额外调用模型。')
+      job.repairing = '正在额外调用一次 DeepSeek 修正内容，按实际用量计费。停止后保留首稿。'
+      repairStatus(job)
+      submitted = true
+      const revised = await ModelClient.generate(retry, q.ticket, controller.signal, () => {})
+      if (controller.signal.aborted) return keep('已停止修正，保留首稿，两次用量已合计。', revised.metadata)
+      if (!repairAccepted(first.lesson, revised.lesson))
+        return keep('修正稿仍未通过核验，保留首稿，两次用量已合计。', revised.metadata)
+      return { ...revised, metadata: combinedUsage(first.metadata, revised.metadata) }
+    } catch (error) {
+      const charge = error.metadata
+        ? '两次用量已合计。'
+        : submitted
+          ? '修正请求用量未确认，请核对 DeepSeek 账单。'
+          : '未额外调用模型。'
+      return keep(
+        (controller.signal.aborted ? '已停止修正。' : '修正未完成。') + '已保留首稿。' + charge,
+        error.metadata,
+      )
+    }
+  }
   async function start(job) {
-    if (locked || Planner.busy() || running || !$('#live') || current() !== job.space)
-      return complain('当前任务状态已变化，请稍后重新预览。')
+    if (
+      locked ||
+      Planner.busy() ||
+      running ||
+      !$('#live') ||
+      current() !== job.space ||
+      (active(job.space)?.id || null) !== job.parent ||
+      job.request.model !== data.model
+    )
+      return complain('当前任务已变化，请重新开始。')
     const { space, m, request, ticket } = job
     const sources = m.sources.map(({ id, sourceId, page, label, text, image }) => ({
       id,
@@ -16333,29 +20118,51 @@ const Studio = (() => {
     }))
     const parent = job.parent
     const controller = new AbortController()
-    running = Object.assign(job, { controller, preview: { ui: {}, sources }, partial: [] })
+    running = Object.assign(job, {
+      controller,
+      preview: { ui: {}, sources, wholeLesson: request.wholeLesson },
+      partial: [],
+    })
     try {
       showLive(job)
       $('#live').scrollIntoView({ block: 'start' })
-      const ev = await ModelClient.generate(request, ticket, controller.signal, (part) => {
-        if (part.type === 'preview') {
+      const pending = ModelClient.generate(request, ticket, controller.signal, (part) => {
+        if (request.wholeLesson && part.type === 'preview' && part.block.kind === 'check') return
+        if (
+          part.type === 'preview' &&
+          (request.inlineExperiments || !['plot', 'flow'].includes(part.block.kind))
+        ) {
           job.partial.push(part.block)
           addPreview(job, part.block, job.partial.length - 1)
         }
         if (!$('#stream-count') || current() !== space) return
         if (part.type === 'progress')
-          $('#stream-count').textContent =
-            '已接收 ' + part.chars + ' 个字符 · 完成 ' + job.partial.length + ' 个部分'
+          $('#stream-count').textContent = job.partial.length
+            ? '已完成 ' + job.partial.length + ' 段，正在继续讲解…'
+            : '正在阅读和分析，请保持页面打开…'
         if (part.type === 'repair') $('#stream-count').textContent = part.message
       })
+      const ev = await pending.then(
+        (first) => repairLesson(job, first),
+        (error) => retryDocument(job, error),
+      )
       const tracked = StudyBook.fromPreview(job.partial, job.preview.ui, ev.lesson.blocks)
+      const coverage = (m.warnings || []).filter((w) =>
+        /未发送|未参与|节选|未纳入|超出|截取|覆盖范围/.test(w),
+      )
+      if (coverage.length)
+        ev.lesson.warnings.push(
+          '本次使用了部分资料。' + cut(coverage[0].replace('下方预览', '课后资料'), 250),
+        )
       const run = {
         id: uid(),
         at: new Date().toISOString(),
         parent: parent || null,
         focus: job.focus ?? null,
         question: request.question,
-        profile: request.profile,
+        profile: request.profile.slice(0, 500),
+        wholeLesson: request.wholeLesson,
+        inlineExperiments: request.inlineExperiments,
         memory: request.memory,
         sources,
         lesson: ev.lesson,
@@ -16365,12 +20172,18 @@ const Studio = (() => {
       const firstRun = !space.id,
         viewing = visible(job.view) && job.view.origin && (active(space)?.id || null) === parent
       if (firstRun) {
-        Object.assign(space, { id: uid(), created: run.at, title: run.lesson.title, runs: [] })
+        Object.assign(space, {
+          id: uid(),
+          created: run.at,
+          title: run.lesson.title,
+          runs: [],
+          preferences: job.pref,
+        })
         data.spaces.unshift(space)
         const kind = space.mode === 'experiment' ? 'labComposer' : 'composer'
         data[kind] = { ...empty(), mode: space.mode || 'study', drafts: space.drafts || [] }
         delete space.drafts
-        if (data.rememberProfile) data[kind].profile = space.profile
+        if (data.rememberProfile && !space.course && !space.slotId) data[kind].profile = space.profile
       }
       space.runs.push(run)
       if (firstRun || viewing || space.active === parent) {
@@ -16445,13 +20258,13 @@ const Studio = (() => {
           data.model = value
           progress(form)
         } else if (name === 'context') s.context = checked
-        else if (name === 'limit') s.limit = Number(value)
+        else if (name === 'inlineExperiments') data.inlineExperiments = checked
         else if (name === 'prior') s.prior = value
         else if (name === 'keep-profile') data.rememberProfile = checked
-        else if (['scope', 'profile', 'question'].includes(name)) s[name] = value
+        else if (['profile', 'preferences', 'question'].includes(name)) s[name] = value
         else return
         persist(
-          ['scope', 'context', 'limit', 'model', 'prior', 'keep-profile'].includes(name)
+          ['inlineExperiments', 'context', 'model', 'prior', 'keep-profile'].includes(name)
             ? undefined
             : 'draft',
         )
@@ -16462,6 +20275,20 @@ const Studio = (() => {
       if (running?.space === s) showLive(running)
       if ($('#room')) {
         const r = active(s)
+        const room = $('#room')
+        const finishMotion = (e) => {
+          if (e.target.closest('.interactive')) flush()
+        }
+        room.addEventListener('change', flush)
+        room.addEventListener('focusout', flush)
+        room.addEventListener('pointerup', finishMotion)
+        room.addEventListener('keyup', finishMotion)
+        cleanups.push(() => {
+          room.removeEventListener('change', flush)
+          room.removeEventListener('focusout', flush)
+          room.removeEventListener('pointerup', finishMotion)
+          room.removeEventListener('keyup', finishMotion)
+        })
         $('#room-note').oninput = (e) => {
           r.note = e.target.value
           r.notedAt = new Date().toISOString()
@@ -16558,6 +20385,16 @@ const Studio = (() => {
         r = active(s)
       if (a === 'connect') return await connect(false)
       if (a === 'preview') return prepare(true)
+      if (a === 'planned') {
+        if (running || preparing || control.disabled) return
+        const { date, slot } = control.dataset
+        control.disabled = true
+        try {
+          return await Planner.learnSlot(date, slot)
+        } finally {
+          control.disabled = false
+        }
+      }
       if (a === 'abort') return running?.controller.abort()
       if (a === 'unfocus') {
         delete s.focus
@@ -16566,6 +20403,8 @@ const Studio = (() => {
         return
       }
       if (a === 'source') return Sources.reference(r, b)
+      if (a === 'sheet')
+        return AtlasView.showRoomSheet(AtlasView.roomSheet(s, Reflection.find(data.planner, s)))
       if (a === 'next') {
         delete s.focus
         return follow(s, null, r.lesson.next[b].prompt)
@@ -16632,6 +20471,7 @@ const Studio = (() => {
     view,
     review,
     library,
+    beginLesson,
     connect,
     mount,
     unmount,
@@ -16640,7 +20480,7 @@ const Studio = (() => {
     empty,
     activity,
     buildMemory,
-    busy: (s) => !!running && (!s || running.space === s),
+    busy: (s) => !!(running || preparing) && (!s || running?.space === s || preparing === s),
   }
 })()
 
@@ -16862,7 +20702,7 @@ const Library = (() => {
        <div class="doc-head"><button class="doc-link" data-document="open" type="button">
        <span class="doc-stamp">${esc(tag)}</span><span><b>${esc(d.title)}</b><small>${d.meta?.count ? Number(d.meta.count) + ' 页或片段 · ' : ''}${d.meta?.kind === 'image' ? '查看照片' : '预览原文'}${usage.length ? '　·　' + usage.join('、') : ''}</small></span></button>
        <button class="btn plain" data-document="options" aria-label="管理 ${esc(d.title)}">•••</button></div>
-        <div class="actions">${d.meta?.kind === 'calendar' ? '<button class="btn" data-document="schedule">用于课表</button>' : '<button class="btn" data-document="course">用于课程</button><button class="btn plain" data-document="schedule">用于课表</button><button class="btn plain" data-document="study">研习</button><button class="btn plain" data-document="experiment">做实验</button>'} </div>
+        <div class="actions">${d.meta?.kind === 'calendar' ? '<button class="btn" data-document="schedule">用于课表</button>' : '<button class="btn" data-document="course">用于课程</button><button class="btn plain" data-document="schedule">用于课表</button><button class="btn plain" data-document="study">带入研习</button>'} </div>
      </article>`
         })
         .join('') ||
@@ -16872,7 +20712,7 @@ const Library = (() => {
   const view = () =>
     title(
       '个人知识库',
-      '上传后只保存在本机，选入计划或研习后才会进入发送预览。',
+      '上传后保存在本机，生成课表或研习内容时才会使用选中的资料。',
       button('存储与备份', 'settings'),
     ) +
     `<section class="library-drop card" id="archive-drop">
@@ -16907,8 +20747,7 @@ const Library = (() => {
      <div class="knowledge-location"><h3>${esc(hit.title)}</h3><span>${esc(page + detail)}</span></div>
      <p class="knowledge-quote">${hit.left ? '…' : ''}${esc(hit.before)}<mark>${esc(hit.match)}</mark>${esc(hit.after)}${hit.right ? '…' : ''}</p>
      <div class="actions"><button type="button" class="btn plain" data-hit-action="open">查看原文</button>
-       <button type="button" class="btn primary" data-hit-action="study">带入研习</button>
-       <button type="button" class="btn" data-hit-action="experiment">带入实验</button></div>
+       <button type="button" class="btn primary" data-hit-action="study">带入研习</button></div>
    </article>`
   }
   function bindSearch(query, cards) {
@@ -16974,7 +20813,7 @@ const Library = (() => {
         summary.push('仅列 ' + results.hits.length + ' 条，优先列出各份资料的首处。可添加关键词缩小范围')
       notes.textContent = summary.join(' · ')
       help.textContent = matchingPages
-        ? '每页展示第一处匹配。带入研习或实验只选这一页或片段，发送前仍可检查。'
+        ? '每页展示第一处匹配。带入研习后只选中这一页或片段，可在课中开启互动实验。'
         : tip
       showMore()
       if (innerWidth <= 740 && form.getBoundingClientRect().top > innerHeight * 0.35)
@@ -17079,7 +20918,7 @@ const Library = (() => {
           picker.dispatchEvent(new Event('change'))
           find.value = run.term
           find.dispatchEvent(new Event('input'))
-        } else if (mode === 'study' || mode === 'experiment') {
+        } else if (mode === 'study') {
           await Planner.learn({
             mode,
             question: '',
@@ -17205,9 +21044,7 @@ const Library = (() => {
             ? [p.calendar, 'custom/time']
             : action === 'course'
               ? [p.materials, 'custom/courses']
-              : action === 'experiment'
-                ? [data.labComposer, 'sim']
-                : [data.composer, 'study']
+              : [data.composer, 'study']
         if (Studio.busy(s)) throw Error('生成期间不能修改本轮资料。')
         Sources.add(s, d)
         await save()
@@ -17251,6 +21088,7 @@ const WeekPreview = (() => {
       pace.maxSession != null ? '每段最多 ' + pace.maxSession + ' 分钟' : '',
       pace.minBreak ? '段间休息至少 ' + pace.minBreak + ' 分钟' : '',
       pace.maxDaily != null ? '单日上限 ' + pace.maxDaily + ' 分钟' : '',
+      pace.minSession != null ? '每次至少 ' + pace.minSession + ' 分钟' : '',
     ].filter(Boolean)
     const notes = [...rules.warnings, ...pace.warnings]
     const name = date === today ? '今天' : '周' + weekday[new Date(date + 'T12:00:00Z').getUTCDay()]
@@ -17414,7 +21252,10 @@ const Welcome = (() => {
   const steps = ['time', 'courses', 'preferences']
   const headings = ['时间安排', '课程与资料', '学习偏好']
   const weekday = '日一二三四五六'
-  const target = () => (data.planner.targetDate >= localDay() ? data.planner.targetDate : localDay())
+  const target = () =>
+    data.planner.targetDate >= localDay()
+      ? data.planner.targetDate
+      : Program.startDate(data.planner.profile, localDay())
   function dial(now) {
     const angle = (now.getHours() * 60 + now.getMinutes()) / 4
     const marks = Array.from({ length: 96 }, (_, i) => {
@@ -17454,9 +21295,9 @@ const Welcome = (() => {
     const date = now.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })
     const cta = has ? '打开每日计划' : started ? '继续私人定制' : '开始私人定制'
     return `<div class="welcome-page"><section class="start-hero">
-    <div class="start-copy"><div class="start-kicker"><i></i>${esc(date)}　·　理工研习室 V1.0</div>
+    <div class="start-copy"><div class="start-kicker"><i></i>${esc(date)}　·　理工研习室 V2.0</div>
     <h1>让学习计划<br>跟上<span>你的节奏</span></h1>
-    <p>告诉我你什么时候有空、想学什么。我会把课程和资料排进今天的空档，再根据你实际完成的内容，调整明天的安排。</p>
+    <p>告诉我什么时候有空、打算多久学完。上传讲义，我会把每一章排进课表，陪你从一道题学到能独立解题。</p>
     <div class="start-buttons"><a id="begin" class="btn start-link" href="${has ? '#' + openPlan() : '#custom/' + (started ? p.step : 'time')}">${cta} <span>→</span></a>
     ${has ? '<a class="start-alt" href="#custom/time">修改私人定制</a>' : data.spaces.length ? '<a class="start-alt" href="#studio">回到已有研习</a>' : ''}</div>
     </div><div class="dial-wrap">${dial(now)}</div>
@@ -17464,32 +21305,37 @@ const Welcome = (() => {
     <div class="welcome-flow">${[
       ['clock', '说说你的日常', '上传课表、作息表，或直接写下什么时候可以学习、什么时候要留给自己。'],
       ['book', '让资料变成课程', '用自己的话描述目标。上传讲义后，DeepSeek 会从中整理章节、知识点和公式。'],
-      ['wave', '每天按进度调整', '从计划表进入研习和实验。哪怕只完成一半，也可以直接写下卡在哪里。'],
+      [
+        'wave',
+        '每天按进度调整',
+        '点开课表就能听讲、动手实验、独立做题。写下卡在哪里，接下来的课就能跟着调整。',
+      ],
     ]
       .map(
         ([icon, h, p], i) =>
           `<article><span class="step-icon">${ico(icon)}</span><div><small>0${i + 1}</small><h2>${h}</h2><p>${p}</p></div></article>`,
       )
       .join('')}</div>
-    <div class="intro-footer"><span>原始资料与学习记录保存在当前浏览器。使用自己的 DeepSeek API，发送前可查看内容和费用。</span><div class="actions">${ModelClient.web ? '<button type="button" class="btn plain" data-act="phone-help">手机使用</button>' : ''}<button type="button" class="btn plain" data-act="import">导入备份</button><a class="btn plain" href="#today">进入个人空间 →</a></div></div>
+    <div class="intro-footer"><span>原始资料与学习记录保存在当前浏览器。生成内容时使用你的 DeepSeek API，按实际调用计费。</span><div class="actions">${ModelClient.web ? '<button type="button" class="btn plain" data-act="phone-help">手机使用</button>' : ''}<button type="button" class="btn plain" data-act="import">导入备份</button><a class="btn plain" href="#today">进入个人空间 →</a></div></div>
    </div>`
   }
   const short = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s)
-  const duration = () =>
-    `<div class="choice-line"><label>每天最多学习 <span>选填</span><div class="num-input"><input aria-label="每天最多学习多少分钟" id="max-minutes" type="number" min="0" max="1440" step="1" placeholder="不限" value="${data.planner.profile.maxMinutes ?? ''}"><span>分钟</span></div></label></div>`
-  function timeSourceOption(m) {
-    if (m !== data.planner.profile.calendar) return ''
-    const files = m.selection.filter(
-      (t) => !data.docs.some((d) => d.id === t.id && d.meta?.kind === 'calendar'),
+  const period = () =>
+    Program.horizon(data.planner.profile, target(), data.planner.profile.planDays, localDay())
+  const periodLabel = () => {
+    const t = period()
+    return (
+      t.start.slice(5).replace('-', '/') + ' — ' + t.end.slice(5).replace('-', '/') + '　·　' + t.days + ' 天'
     )
-    if (!files.length) return ''
-    const dated = files.some((v) => v.pickedOn && v.pickedOn !== localDay())
-    return `<label class="tick"><input name="calendar-read" type="checkbox" ${m.readTimes !== false ? 'checked' : ''}>在本机核对附件里的文字时段</label>
-      <small>课表中明确的占用会从可学时间中扣除。若分列有误，可以关闭核对。已选附件仍会出现在发送预览中。</small>
-      ${dated ? '<button type="button" class="btn plain" id="reanchor-calendar">按今天重新理解附件中的相对日期</button>' : ''}`
   }
-  const scope = (m) =>
-    `<details class="source-scope"><summary>资料范围</summary><label class="tick"><input type="checkbox" name="whole" ${m.scope === 'full' ? 'checked' : ''}>发送所有选中页的文字</label><small>默认按篇幅和需求选段。点文件名可限制页码、附上原图。扫描版 PDF 可选择需要识别的图片页。</small>${timeSourceOption(m)}</details>`
+  function calendarNote(m) {
+    if (
+      m !== data.planner.profile.calendar ||
+      !m.selection.some((v) => v.pickedOn && v.pickedOn !== localDay())
+    )
+      return ''
+    return '<button type="button" class="btn plain" id="reanchor-calendar">附件中的相对日期改为按今天理解</button>'
+  }
   function exactWindows(p) {
     return p.windows
       .map(
@@ -17500,7 +21346,7 @@ const Welcome = (() => {
   }
   const fileDescription = (step) =>
     step === 'time'
-      ? '支持课表截图、PDF、Excel 和 ICS 日历。时间图会标出能识别的时段，附图由 DeepSeek 分析。'
+      ? '支持课表截图、PDF、Excel 和 ICS 日历。也可以只写作息。'
       : '支持照片、PDF、Word、课件、电子表格、笔记和代码。'
   function stage(number, p) {
     const k = steps[number]
@@ -17508,12 +21354,12 @@ const Welcome = (() => {
     const title = ['一天里，哪些时间留给学习？', '最近想学什么？', '怎样学更适合你？'][number]
     const hint = [
       '写下你的作息和空档，或直接上传课表。两种方式可以一起用。',
-      '课程不限专业。可以说说目标、目前的进度，或直接上传教材让我整理。',
+      '说说要学的内容、进度和期限，也可以直接上传教材。',
       '告诉我不想被打扰的时间、喜欢的学习方法，以及最近的状态。',
     ][number]
     const ph = [
       '比如，周一到周五上午有课，下午两点到五点有空。周三要去实验室，晚上十点后不学习。',
-      '比如，我想从零开始学机械设计，先弄懂齿轮传动。另外还要准备下周的大学物理考试。',
+      '比如，我想用 7 天复习完两门课，机械设计从齿轮传动开始，大学物理多练计算题。',
       '比如，午饭后想休息到两点。先让我动手试，再讲推导。学半小时后休息十分钟，不要把空档排满。',
     ][number]
     const m = number === 0 ? p.calendar : p.materials
@@ -17522,32 +21368,38 @@ const Welcome = (() => {
    <div class="stage-overline">${ico(['clock', 'book', 'settings'][number])} ${headings[number]}</div>
    <h1>${title}</h1><p class="stage-lede">${hint}</p>
    <label class="plain-request"><span>${['我的作息', '学习目标', '我的偏好（选填）'][number]}</span>
-    <textarea name="${name}" id="profile-text" rows="4" maxlength="12000" placeholder="${ph}">${esc(p[name])}</textarea></label>
+    <textarea name="${name}" id="profile-text" rows="4" maxlength="30000" placeholder="${ph}">${esc(p[name])}</textarea></label>
    <div class="relative-date" hidden></div>
    ${number !== 1 ? `<div id="time-readings">${timingHint()}</div>` : ''}${number === 1 ? `<div class="subject-shortcuts"><small>也可以点选</small>${optional.map((s) => `<button type="button" data-subject="${s}">＋ ${s}</button>`).join('')}</div>` : ''}
-   ${number !== 2 ? `<div class="intake ${k}">${Sources.panel(m).replace('上传资料', number === 0 ? '上传课表或作息表' : '上传课程资料')}<p class="source-help">${fileDescription(k)}</p>${m.selection.length ? scope(m) : ''}</div>` : ''}
+   ${number !== 2 ? `<div class="intake ${k}">${Sources.panel(m).replace('上传资料', number === 0 ? '上传课表或作息表' : '上传课程资料')}<p class="source-help">${fileDescription(k)}</p>${calendarNote(m)}</div>` : ''}
    ${
      number === 0
-       ? `<details id="week-mobile" hidden><summary>查看近期时间图</summary><div class="mobile-week-content"></div></details><details class="exact-hours" ${p.windows.length ? 'open' : ''}><summary>指定确切时段 <small>选填</small></summary><p class="sub">需要严格遵守的时间可以单独标出。跨午夜的安排可以写在上方。</p>
-    <div class="exact-controls">
-    <select id="window-mode" aria-label="时段用途"><option value="blocked">不学习</option><option value="available">可学习</option></select>
-    <select id="window-repeat" aria-label="适用日期"><option value="all">每天</option><option value="${localDay()}">仅今天</option><option value="${Strategy.shift(localDay(), 1)}">仅明天</option>${[1, 2, 3, 4, 5, 6, 0].map((i) => `<option value="${i}">周${weekday[i]}</option>`).join('')}</select>
-    <input type="time" id="window-from" aria-label="开始时间"><span>到</span><input type="time" id="window-until" aria-label="结束时间"><button class="btn" type="button" id="add-window">添加时段</button></div>
-    <div id="exact-list">${exactWindows(p)}</div></details>`
+       ? `<details id="week-mobile" hidden><summary>查看近期时间图</summary><div class="mobile-week-content"></div></details><div id="exact-list">${exactWindows(p)}</div>`
        : ''
    }
    ${
      number === 2
-       ? `<div class="final-options">${duration()}<label>计划日期<input type="date" id="target-date" max="9999-12-20" value="${target()}" min="${localDay()}"></label></div>
-   <details class="cloud-options"><summary>复盘范围与生成设置</summary>${cloudOptions(p)}</details>`
+       ? `<section class="period-picker">
+   <div class="period-summary">${ico('calendar')}<span>课程表<small id="period-reason">${esc(period().reason)}</small></span><b id="period-label">${esc(periodLabel())}</b></div>
+   <details class="period-edit"><summary>调整日期</summary><div class="actions">
+     <label>开始日期<input type="date" id="target-date" max="9999-09-30" value="${target()}" min="${localDay()}" required></label>
+     <label>连续天数<input type="number" id="period-days" inputmode="numeric" min="1" max="90" step="1" placeholder="${period().days}" value="${p.planDays || ''}"></label>
+     <button id="reset-period" type="button" class="btn plain">按文字自动确定</button>
+   </div></details>
+   ${p.maxMinutes != null ? `<button id="remove-minute-limit" type="button" class="exact-pill">保留旧设置 · 每日最多 ${p.maxMinutes} 分钟　×</button>` : ''}
+   </section>
+   ${cloudOptions(p, true)}`
        : ''
    }
   </div>`
   }
-  function cloudOptions(p) {
-    return `<label class="tick"><input name="include-learning" type="checkbox" ${p.includeLearning ? 'checked' : ''}>参考个人研习、错题、实验预测方向与复习日期</label>
-   <div class="actions"><label>云端模型<select name="model">${ModelClient.options.map(([m, name]) => `<option value="${m}" ${m === data.model ? 'selected' : ''}>${name}</option>`).join('')}</select></label><label>输出上限<select name="maxTokens">${[4000, 7000, 10000, 16000].map((t) => `<option value="${t}" ${p.maxTokens === t ? 'selected' : ''}>${t} tokens</option>`).join('')}</select></label></div>
-   <p class="sub">只发送预览中列出的材料和近期学习记录。每轮单独确认。</p>`
+  function cloudOptions(p, custom = false) {
+    return `<div class="course-options">
+    <div class="course-options-row"><label>云端模型<select name="model">${ModelClient.options.map(([m, name]) => `<option value="${m}" ${m === data.model ? 'selected' : ''}>${name}</option>`).join('')}</select></label>
+    ${custom ? `<label class="tick"><input name="inline-experiments" id="inline-experiments" type="checkbox" ${data.inlineExperiments !== false ? 'checked' : ''}>课内互动实验</label>` : ''}</div>
+    <label class="tick"><input name="include-learning" type="checkbox" ${p.includeLearning ? 'checked' : ''}>结合近期研习和错题调整课程</label>
+    <small>${custom ? '生成时将作息、目标、偏好和所选资料交给 DeepSeek。' : '将结合已选资料和学习反馈重新排课。'}使用你的 API，按实际调用计费。</small>
+    </div>`
   }
   function timingHint() {
     const p = data.planner.profile
@@ -17571,7 +21423,7 @@ const Welcome = (() => {
     }
     if (!days.length && !notes.size) return ''
     return `<details class="time-readings"><summary>核对文字中的时间 ${notes.size ? '· 有待确认的描述' : '· 已找到 ' + days.length + ' 天'}</summary>
-    <p class="sub">按本机能识别的文字和指定时段展示。ICS 日历在本机按计划日读取，其他所选资料在最后一步交给 DeepSeek。若有出入，请补充日期和上下午。</p>
+    <p class="sub">这里仅展示已经识别的时间。排课时会结合你的完整描述和附件。</p>
     ${days.join('')}${[...notes].map((t) => `<small>${esc(t)}</small>`).join('')}</details>`
   }
   function recoverSetup() {
@@ -17625,11 +21477,11 @@ const Welcome = (() => {
    <section class="wizard-frame"><form id="custom-form" data-step="${number}" autocomplete="off">${stage(number, p)}
    <p role="alert" id="plan-error" class="danger"></p>
    <div class="wizard-footer"><a href="${number ? '#custom/' + steps[number - 1] : '#intro'}" class="btn plain">← ${number ? '上一步' : '返回简介'}</a>
-   <button type="submit" class="btn primary" id="step-next">${number === 2 ? '预览并生成计划' : '下一步 · ' + headings[number + 1]}　→</button></div></form>
+   <button type="submit" class="btn primary" id="step-next">${number === 2 ? '生成 ' + period().days + ' 天课程表' : '下一步 · ' + headings[number + 1]}　→</button></div></form>
    <div class="wizard-note">${heroArt()}<div class="wizard-counter">0${number + 1} <span>/ 03</span></div>
     ${number === 0 ? '<h2>从自己的时间出发</h2><p>一份课程表，一段文字，或两者一起。先把能用的时间和想保留的时间说清楚。</p>' : `<h2>已经写下的安排</h2><a class="brief" href="#custom/time"><b>时间安排　↗</b><span>${esc(brief(p.schedule, p.calendar) + (p.windows.length ? '　' + p.windows.length + ' 个指定时段' : '')) || '还未填写'}</span></a>${number === 2 ? `<a class="brief" href="#custom/courses"><b>课程与资料　↗</b><span>${esc(brief(p.courses, p.materials)) || '还未填写'}</span></a>` : ''}`}
     ${number === 0 ? '<section id="week-desktop" hidden></section>' : ''}<div class="wizard-info">${ico('check')}<span id="draft-state" role="status">输入会在当前浏览器保存</span></div></div></section>
-   <div class="wizard-caption">${data.planner.drafts?.length ? '<button class="btn plain" type="button" id="extra-setups">其他定制草稿（' + data.planner.drafts.length + '）</button>' : ''}前两步只在本机整理，最后把三步内容一起交给 DeepSeek。</div><div id="plan-live"></div>
+   <div class="wizard-caption">${data.planner.drafts?.length ? '<button class="btn plain" type="button" id="extra-setups">其他定制草稿（' + data.planner.drafts.length + '）</button>' : ''}前两步仅保存在本机。完成定制后，直接生成课程表。</div><div id="plan-live"></div>
   </div>`
   }
   function validate(p, n) {
@@ -17644,7 +21496,7 @@ const Welcome = (() => {
       const t = e.target
       if (t.name === 'model') data.model = t.value
       else if (t.name === 'include-learning') p.includeLearning = t.checked
-      else if (t.name === 'maxTokens') p.maxTokens = +t.value
+      else if (t.name === 'inline-experiments') data.inlineExperiments = t.checked
       else return
       save()
     })
@@ -17666,20 +21518,18 @@ const Welcome = (() => {
     }
     if (n !== 2) {
       Sources.bind(f, m)
-      f.addEventListener('sourcesupdated', () => {
-        const existing = $('.source-scope', f)
-        if (!existing && m.selection.length) $('.intake', f).insertAdjacentHTML('beforeend', scope(m))
-        if (existing && !m.selection.length) existing.remove()
-        else if (existing && n === 0) {
-          const open = existing.open
-          existing.outerHTML = scope(m)
-          if (open) $('.source-scope', f).open = true
-        }
-        changed()
-      })
+      f.addEventListener('sourcesupdated', changed)
     }
     bindOptions(f, p)
     function changed() {
+      if (n === 2) {
+        $('#period-label').textContent = periodLabel()
+        if (document.activeElement !== $('#target-date') && Strategy.dayOK(target()))
+          $('#target-date').value = target()
+        $('#period-reason').textContent = period().reason
+        $('#period-days').placeholder = period().days
+        $('#step-next').textContent = '生成 ' + period().days + ' 天课程表　→'
+      }
       fail('')
       clearTimeout(hintTimer)
       if (n !== 1)
@@ -17714,11 +21564,10 @@ const Welcome = (() => {
     }
     f.addEventListener('input', (e) => {
       const t = e.target
-      if (t.name === 'whole') m.scope = t.checked ? 'full' : 'auto'
-      else if (t.name === 'calendar-read' && n === 0) m.readTimes = t.checked
-      else if (t.id === 'max-minutes') {
+      if (t.id === 'period-days') {
         if (!t.validity.valid) return
-        p.maxMinutes = t.value === '' ? null : +t.value
+        if (t.value) p.planDays = Number(t.value)
+        else delete p.planDays
       } else if (t.id === 'target-date' && t.validity.valid && Strategy.dayOK(t.value))
         data.planner.targetDate = t.value
       else return
@@ -17739,18 +21588,16 @@ const Welcome = (() => {
         toast('已按今天重新理解附件中的“今天”和“明天”。')
         changed()
       }
-      if (btn.id === 'add-window') {
-        const start = $('#window-from').value,
-          end = $('#window-until').value,
-          type = $('#window-mode').value,
-          repeat = $('#window-repeat').value
-        if (!start || !end || end <= start) return fail('请选择同一天内有效的起止时间。')
-        if (p.windows.length >= 128) return fail('指定时段数量过多，请合并相邻时段。')
-        if (
-          !p.windows.some((x) => x.type === type && x.repeat === repeat && x.start === start && x.end === end)
-        )
-          p.windows.push({ type, repeat, start, end })
-        $('#exact-list').innerHTML = exactWindows(p)
+      if (btn.id === 'reset-period') {
+        delete p.planDays
+        delete data.planner.targetDate
+        $('#target-date').value = target()
+        $('#period-days').value = ''
+        changed()
+      }
+      if (btn.id === 'remove-minute-limit') {
+        p.maxMinutes = null
+        btn.remove()
         changed()
       }
       if (btn.dataset.removeWindow != null) {
@@ -17759,6 +21606,13 @@ const Welcome = (() => {
         changed()
       }
     }
+    f.addEventListener(
+      'invalid',
+      (e) => {
+        if (e.target.closest('.period-edit')) e.target.closest('.period-edit').open = true
+      },
+      true,
+    )
     f.onsubmit = async (e) => {
       e.preventDefault()
       if (f.dataset.parsing) return fail('课表或资料正在解析，请稍候。')
@@ -17775,7 +21629,7 @@ const Welcome = (() => {
           toast(validate(p, i))
           return
         }
-      await start(target())
+      await start(target(), { period: period(), custom: true })
     }
   }
   function relativeDate(el, value, origin, reset) {
@@ -18081,7 +21935,7 @@ const DayView = (() => {
     return `<section class="calendar-strip">
     <div class="calendar-head"><div><small>${date.slice(0, 4)} 年　·　${date === localDay() ? '今天' : date === Strategy.shift(localDay(), 1) ? '明天' : date < localDay() ? '学习回顾' : '计划日'}</small><h1>${dateText(date)}</h1></div>
     <div class="actions">${date !== localDay() ? '<a class="btn" href="#today">回到今天</a>' : ''}<input type="date" value="${date}" id="jump-date" min="1900-01-10" max="9999-12-20" aria-label="查看其他日期"><a href="#custom/time" class="btn plain">${ico('settings')}修改定制</a></div></div>
-    <nav class="week-bar" aria-label="按日期查看计划">
+    <nav class="week-bar" ${get(date)?.period?.end > get(date)?.period?.start ? 'hidden' : ''} aria-label="按日期查看计划">
      <a class="week-move" href="${jump(Strategy.shift(date, -7))}" aria-label="上一周">‹</a>
      ${Array.from({ length: 7 }, (_, i) => {
        const d = Strategy.shift(start, i),
@@ -18247,12 +22101,41 @@ const DayView = (() => {
     return result
   }
 
+  function lesson(d, s) {
+    const task = checkedSlot(s).exercise
+    const prior = Strategy.previous(planner(), d.date, s, data.spaces)
+    const catalog = planner().catalogs.find((v) => v.id === s.catalog)
+    const meta = [s.chapter, ...(s.related || [])].filter(Boolean).join('、')
+    const question = [
+      '这节课约 ' + length(s) + ' 分钟。' + (meta ? '围绕 ' + trim(meta, 500) + ' 讲授。' : ''),
+      Strategy.lessonPrompt(s, task, 'study', prior),
+    ].join('\n')
+    return {
+      auto: true,
+      course: s.course,
+      chapter: s.chapter,
+      question,
+      mode: 'study',
+      prior: prior?.room,
+      refs: s.refs,
+      slotId: s.id,
+      planDate: d.date,
+      catalog,
+    }
+  }
+  const roomFor = (s) =>
+    data.spaces
+      .filter((x) => x.slotId === s.id && !x.archived && x.mode !== 'experiment')
+      .sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated))[0]
   function slot(d, s) {
     const { exercise: shown, note } = checkedSlot(s)
     const isPinned = d.pins?.includes(s.id) || false
-    const canPin = d.date > localDay() || (d.date === localDay() && minute(s.start) > current())
     const prior = Strategy.previous(planner(), d.date, s, data.spaces)
-    const rooms = data.spaces.filter((x) => x.slotId === s.id && !x.archived)
+    const currentRoom = roomFor(s)
+    const canPin =
+      !currentRoom?.runs?.length &&
+      (d.date > localDay() || (d.date === localDay() && minute(s.start) > current()))
+    const rooms = data.spaces.filter((x) => x.slotId === s.id && !x.archived && x !== currentRoom)
     const archive = planner().catalogs.find((c) => c.id === s.catalog)
     const courseIndex = (archive || planner()).courses.findIndex((c) => c.name === s.course)
     const chapterIndex = (archive || planner()).courses[courseIndex]?.chapters.findIndex(
@@ -18268,14 +22151,14 @@ const DayView = (() => {
           (older ? '/' + archive.id : '')
     return `<article class="day-slot ${active(s, d.date) ? 'is-current' : ''}" data-slot="${esc(s.id)}">
     <div class="time-pin"><i></i><time>${esc(s.start)}</time><span>${esc(s.end)}</span><small>${length(s)} 分钟</small></div>
-    <div class="slot-card"><div class="slot-strip"><div>${link ? `<a class="slot-course" href="${link}">${esc(s.course)} ↗</a>` : chip(s.course)}${s.chapter ? '<small>' + esc(s.chapter) + '</small>' : ''}${canPin ? `<button type="button" data-pin-slot class="pin-slot" aria-pressed="${isPinned}" title="固定后调整日程时会保留此段">${isPinned ? '已固定 ✓' : '固定时段'}</button>` : ''}</div><span class="slot-progress">${report(s)}</span></div>
+    <div class="slot-card"><div class="slot-strip"><div>${link ? `<a class="slot-course" href="${link}">${esc(s.course)} ↗</a>` : chip(s.course)}${s.chapter ? '<small>' + esc([s.chapter, ...(s.related || [])].join(' · ')) + '</small>' : ''}${canPin ? `<button type="button" data-pin-slot class="pin-slot" aria-pressed="${isPinned}" title="固定后调整日程时会保留此段">${isPinned ? '已固定 ✓' : '固定时段'}</button>` : ''}</div><span class="slot-progress">${report(s)}</span></div>
      <h2>${Classroom.rich(shown.title)}</h2>
      ${prior ? `<a class="carried-from" href="${jump(prior.date)}"><strong>接续 ${esc(dateText(prior.date))} →</strong> ${esc(trim(prior.slot.feedback?.remaining || prior.slot.title, 155))}</a>` : ''}
      <p class="slot-method">${Classroom.rich(shown.method)}</p>
      <div class="slot-goal">${ico('check')}<span>${Classroom.rich(shown.goal)}</span></div>${note}
      <details class="rationale"><summary>为什么这样安排</summary><p>${Classroom.rich(shown.reason)}</p>
        <div class="actions">${s.refs.map((id) => `<button class="btn plain" type="button" data-plan-source="${esc(id)}">查看资料 ${esc(id)}</button>`).join('')}</div></details>
-     <div class="actions slot-actions">${rooms.map((x) => `<a class="btn" href="#studio/${esc(x.id)}/${esc(x.active)}">继续${x.mode === 'experiment' ? '实验' : '研习'} · ${esc(trim(x.title, 18))}</a>`).join('')}<button type="button" data-plan-study="study" class="btn ${rooms.length ? '' : 'primary'}">${ico('book')}${rooms.length ? '新研习' : '开始研习'}</button><button type="button" data-plan-study="experiment" class="btn plain">${ico('pulse')}做实验</button>${d.date === localDay() ? `<button type="button" class="btn plain start-clock" data-clock="start" data-date="${d.date}" data-clock-id="${s.id}">开始计时</button>` : ''}</div>
+     <div class="actions slot-actions">${rooms.map((x) => `<a class="btn" href="#studio/${esc(x.id)}/${esc(x.active)}">继续${x.mode === 'experiment' ? '实验' : '研习'} · ${esc(trim(x.title, 18))}</a>`).join('')}<button type="button" data-plan-study="study" title="使用当前 DeepSeek 模型生成整节课，按 API 用量计费" class="btn primary">${ico('book')}${currentRoom ? '继续上课' : '开始上课'}</button>${d.date === localDay() ? `<button type="button" class="btn plain start-clock" data-clock="start" data-date="${d.date}" data-clock-id="${s.id}">开始计时</button>` : ''}</div>
      ${record(s)}
     </div></article>`
   }
@@ -18300,11 +22183,11 @@ const DayView = (() => {
       .map(
         (
           s,
-        ) => `<button type="button" class="jump-slot" data-slot-jump="${esc(s.id)}"><time>${esc(s.start)}–${esc(s.end)}</time>
-      <b>${esc(s.course)}</b><span>${esc(checkedSlot(s).exercise.title)}</span><small data-jump-record="${esc(s.id)}">${Strategy.recorded(s) ? report(s) : active(s, d.date) ? '进行中' : '查看时段'}　↘</small></button>`,
+        ) => `<div class="timetable-row"><button type="button" class="jump-slot" data-slot-jump="${esc(s.id)}"><time>${esc(s.start)}–${esc(s.end)}</time>
+      <b>${esc(s.course)}</b><span>${esc(checkedSlot(s).exercise.title)}</span><small data-jump-record="${esc(s.id)}">${Strategy.recorded(s) ? report(s) : active(s, d.date) ? '进行中' : '查看时段'}　↘</small></button><button type="button" class="quick-lesson" data-open-lesson="${esc(s.id)}">${roomFor(s) ? '继续' : '上课'} →</button></div>`,
       )
       .join('')
-    return `<section class="overview-table" aria-label="学习时间表"><div class="row"><h2>学习时间表</h2><span>${d.slots.length} 段　·　${d.slots.reduce((t, s) => t + length(s), 0)} 分钟</span></div>${rows}</section>`
+    return `<section class="overview-table" aria-label="学习时间表"><div class="row"><h2>学习时间表</h2><span>${d.slots.length} 段　·　${d.slots.reduce((t, s) => t + length(s), 0)} 分钟</span></div>${rows}<small class="lesson-fee">打开新课时，由 DeepSeek 结合本节资料讲授，按 API 用量计费。继续已保存的课可直接阅读。</small></section>`
   }
   function summary(d, archive = false) {
     const has = d.slots.length > 0,
@@ -18353,13 +22236,55 @@ const DayView = (() => {
     <div><small>我的课程</small><p>${esc(trim(p.profile.courses) || '参照课程资料')} ${p.profile.materials.selection.length ? ' · ' + p.profile.materials.selection.length + ' 份附件' : ''}</p></div></div>
     ${adjustForm(date, false)}</section>`
   }
+
+  function programOverview(d) {
+    if (!d?.period || d.period.start === d.period.end) return ''
+    const seq = planner().days.filter((v) => v.date >= d.period.start && v.date <= d.period.end)
+    const todayIndex = seq.indexOf(d),
+      all = seq.flatMap((v) => v.slots)
+    const courses = [...new Set(all.map((s) => s.course))]
+    const duration = all.reduce((n, s) => n + length(s), 0)
+    const tag =
+      duration % 60
+        ? Math.floor(duration / 60) + ' 小时 ' + (duration % 60) + ' 分钟'
+        : duration / 60 + ' 小时'
+    const scale = Math.max(1, ...seq.map((v) => v.slots.reduce((n, t) => n + length(t), 0)))
+    return `<section class="program-road" aria-label="整个学习周期">
+    <div class="road-head"><div><small>第 ${todayIndex + 1} / ${seq.length} 天</small>
+      <strong>${d.period.start.slice(5).replace('-', '/')} — ${d.period.end.slice(5).replace('-', '/')}</strong></div>
+      <span>${courses.length} 门课程 · ${all.length} 节 · ${tag}</span></div>
+    <nav class="road-days" aria-label="逐日课程分布">${seq
+      .map((v, i) => {
+        const totals = courses.map((c) =>
+          v.slots.filter((t) => t.course === c).reduce((n, s) => n + length(s), 0),
+        )
+        const mins = totals.reduce((a, b) => a + b, 0)
+        return `<a href="${jump(v.date)}" class="road-day" ${d === v ? 'aria-current="date"' : ''} title="${esc(v.summary)}"><span>${v.date === localDay() ? '今天' : v.date.slice(5).replace('-', '/')}</span>
+        <div class="road-bars">${totals.map((m, j) => (m ? `<i class="unit-${j % 6}" style="width:${(100 * m) / scale}%"></i>` : '')).join('')}</div>
+        <small>${mins ? mins + ' 分钟' : '未排课'}</small></a>`
+      })
+      .join('')}</nav>
+    <div class="road-legend">${courses.map((c, i) => `<span><i class="unit-${i % 6}"></i>${esc(c)}</span>`).join('')}</div>
+    <details class="road-outline"><summary>查看全部课时</summary>
+    ${all.length && globalThis.CalendarFile?.writeMany ? '<button class="btn" type="button" data-period-ics>整期课表导出到日历</button>' : ''}
+    ${seq
+      .map(
+        (
+          v,
+        ) => `<div class="road-lesson"><a href="${jump(v.date)}"><b>${esc(dateText(v.date))}</b><span>${esc(v.summary)}</span></a>
+     ${v.slots.map((t) => `<a href="${jump(v.date)}/${esc(t.id)}"><time>${t.start}–${t.end}</time><span>${esc(t.course)} · ${esc(checkedSlot(t).exercise.title)}</span></a>`).join('')}</div>`,
+      )
+      .join('')}
+    </details></section>`
+  }
   function adjustForm(date, redo) {
     const p = planner()
     return `<form id="adjust-plan">${questions(date)}<label>${redo ? '想调整哪里？' : '这一天有什么变化？'}<textarea id="adjust" rows="3" maxlength="4000" placeholder="可以补充临时安排、想优先解决的难点，或希望怎样调整节奏。">${esc(p.adjustments[date] || '')}</textarea></label>
    <div class="relative-date" hidden></div>
-   ${redo ? '<p class="sub">已固定、已经开始或写过记录的时段会保留。其余时段按新要求重排，原版本仍可查看。</p>' : ''}
-   ${Strategy.reusable(p) ? '<label class="tick reuse-course"><input type="checkbox" id="reuse-catalog" checked>沿用现有课程目录，不重传教材正文</label>' : ''}<details class="cloud-options"><summary>复盘范围与生成设置</summary>${Welcome.cloudOptions(p.profile)}</details>
-   <button type="submit" class="btn primary plan-cta">${redo ? '预览调整请求' : date === localDay() ? '预览并生成今日计划' : date === Strategy.shift(localDay(), 1) ? '预览并生成明日计划' : '预览并生成计划'}　→</button></form>`
+   ${redo ? '<p class="sub">已开过课、已固定、已经开始或写过记录的时段会保留。其余时段按新要求重排，原版本仍可查看。</p>' : ''}
+   ${redo && get(date)?.period?.end > date ? `<label class="tick"><input type="checkbox" name="remaining-course">同步调整后续课程，直到 ${esc(get(date).period.end.slice(5).replace('-', '/'))}</label>` : ''}
+   ${Welcome.cloudOptions(p.profile)}
+   <button type="submit" class="btn primary plan-cta">${redo ? '按新要求重排' : '生成这一天的安排'}　→</button></form>`
   }
   function today(input) {
     const p = planner(),
@@ -18376,11 +22301,15 @@ const DayView = (() => {
           ? '回到今天'
           : '规划下一天'
     const nextButton = `<a class="btn primary next-day" href="${jump(ahead)}">${label}　→</a>`
+    const adapt =
+      d && d.period?.end >= ahead
+        ? `<button type="button" class="btn adapt-plan" data-adapt>按学习进度调整后续 ${Program.span(ahead, d.period.end)} 天</button>`
+        : ''
     const ready =
       (p.profile.schedule.trim() || p.profile.calendar.selection.length || p.profile.windows.length) &&
       (p.profile.courses.trim() || p.profile.materials.selection.length)
     const empty = `<section class="card day-empty"><div class="iconBox">${ico('calendar')}</div><h2>${date < localDay() ? '这一天没有计划' : '先告诉我你的时间和目标'}</h2><p class="sub">${date < localDay() ? '此日期没有保存的学习安排。' : '直接描述作息和课程，或上传课表与教材。'}</p>${date < localDay() ? nextButton : '<a class="btn primary" href="#custom/time">开始私人定制　→</a>'}</section>`
-    return `<div id="day-plan" data-date="${date}">${calendar(date)}<div id="plan-live"></div><p class="danger" role="alert" id="plan-error"></p>
+    return `<div id="day-plan" data-date="${date}">${calendar(date)}${programOverview(d)}<div id="plan-live"></div><p class="danger" role="alert" id="plan-error"></p>
     ${
       !d && (!ready || date < localDay())
         ? empty
@@ -18389,12 +22318,12 @@ const DayView = (() => {
      <div class="day-rail">
       ${
         d
-          ? `<section class="card daily-total"><div id="day-progress">${progress(d)}</div>${nextButton}
+          ? `<section class="card daily-total"><div id="day-progress">${progress(d)}</div>${nextButton}${adapt}
        ${date >= localDay() ? `<details class="rearrange" ${p.adjustments[date] ? 'open' : ''}><summary>调整这一天</summary>${adjustForm(date, true)}</details>` : ''}${previousVersions(d)}</section>`
           : ''
       }
       <section class="card"><h2>${d ? '带入下一天' : '本次复盘'}</h2><div id="habit-info">${learnings(Cadence.analyze(p.days, d ? ahead : date))}</div></section>
-      ${d ? `<div class="actions"><a class="btn plain" href="#courses">${ico('book')}我的课程</a><a class="btn plain" href="#journal">${ico('bars')}查看记录</a>${d.slots.length && globalThis.CalendarFile ? '<button class="btn plain" type="button" data-ics>导出到日历</button>' : ''}</div>` : ''}
+      ${d ? `<div class="actions"><a class="btn plain" href="#courses">${ico('book')}我的课程</a><a class="btn plain" href="#journal">${ico('bars')}查看记录</a>${d.slots.length && globalThis.CalendarFile ? '<button class="btn plain" type="button" data-ics>导出当天日历</button>' : ''}</div>` : ''}
      </div></div>`
     }</div>`
   }
@@ -18450,7 +22379,9 @@ const DayView = (() => {
       }
       f.onsubmit = (e) => {
         e.preventDefault()
-        start(date)
+        if (f.elements['remaining-course']?.checked && d?.period)
+          start(date, { period: { start: date, end: d.period.end }, parent: d.period })
+        else start(date, { parent: d?.period })
       }
     }
     if (f)
@@ -18475,6 +22406,8 @@ const DayView = (() => {
       })
     if (!d) return
     const read = (node) => d.slots.find((s) => s.id === node.dataset.slot)
+    const shown = $('.road-day[aria-current]', root)
+    if (shown) shown.parentNode.scrollLeft = Math.max(0, shown.offsetLeft - shown.parentNode.offsetLeft - 70)
     const target = route()[2]
     if (target)
       requestAnimationFrame(() => {
@@ -18533,14 +22466,39 @@ const DayView = (() => {
     root.addEventListener('click', async (e) => {
       const control = e.target.closest('button')
       if (!control) return
-      if (control.hasAttribute('data-ics')) {
+      if (control.hasAttribute('data-adapt')) {
+        const next = date < localDay() ? localDay() : Strategy.shift(date, 1)
+        if (d.period?.end >= next)
+          await start(next, { period: { start: next, end: d.period.end }, parent: d.period })
+        return
+      }
+      if (control.hasAttribute('data-ics') || control.hasAttribute('data-period-ics')) {
         try {
-          const slots = d.slots.map((s) => ({ ...s, ...checkedSlot(s).exercise }))
-          const text = CalendarFile.write({ date: d.date, at: d.at, slots })
-          download(new Blob([text], { type: 'text/calendar;charset=utf-8' }), '理工研习室-' + d.date + '.ics')
+          const period = control.hasAttribute('data-period-ics') && d.period
+          const days = period
+            ? planner().days.filter((v) => v.date >= period.start && v.date <= period.end)
+            : [d]
+          const text = CalendarFile.writeMany(
+            days.map(({ date, at, slots }) => ({
+              date,
+              at,
+              slots: slots.map((s) => ({ ...s, ...checkedSlot(s).exercise })),
+            })),
+          )
+          const label = period ? period.start + '至' + period.end : d.date
+          download(new Blob([text], { type: 'text/calendar;charset=utf-8' }), '理工研习室-' + label + '.ics')
           toast('已导出学习安排，不含完成记录。')
         } catch (error) {
           fail(error.message)
+        }
+        return
+      }
+      if (control.dataset.openLesson) {
+        control.disabled = true
+        try {
+          await Planner.learnSlot(d.date, control.dataset.openLesson)
+        } finally {
+          control.disabled = false
         }
         return
       }
@@ -18622,24 +22580,13 @@ const DayView = (() => {
       }
       if (control.dataset.planSource) Sources.reference(course, control.dataset.planSource)
       if (control.dataset.planStudy) {
-        const mode = control.dataset.planStudy
-        const task = checkedSlot(s).exercise
-        const prior = Strategy.previous(planner(), d.date, s, data.spaces)
-        const question = Strategy.lessonPrompt(s, task, mode, prior)
+        control.disabled = true
         try {
-          await learn({
-            course: s.course,
-            chapter: s.chapter,
-            question,
-            mode,
-            prior: prior?.room,
-            refs: s.refs,
-            slotId: s.id,
-            planDate: d.date,
-            catalog: course,
-          })
-        } catch (err) {
-          fail(err.message)
+          await Planner.learnSlot(d.date, s.id)
+        } catch (e) {
+          fail(e.message)
+        } finally {
+          control.disabled = false
         }
       }
     })
@@ -18659,12 +22606,12 @@ const DayView = (() => {
       if (indicator && !Strategy.recorded(s)) indicator.textContent = (now ? '进行中' : '查看时段') + '　↘'
     }
   }
-  return { today, journal, mount, get, dateText, previewDay, tick }
+  return { today, journal, mount, get, lesson, dateText, previewDay, tick }
 })()
 
 ;
 /* planner.js */
-// Gateway controller. Preparing the preview reads local files and never calls DeepSeek.
+// A single student action starts the catalog, scheduling and time checks.
 const Planner = (() => {
   let running = null,
     preparing = false,
@@ -18675,151 +22622,376 @@ const Planner = (() => {
     box.textContent = message
     if (message) box.scrollIntoView({ block: 'nearest' })
   }
-  const line = (name, t, open = false) =>
-    t
-      ? `<details ${open ? 'open' : ''}><summary>${esc(name)}</summary><div class="note">${esc(t)}</div></details>`
-      : ''
-  const selectedDate = () => $('#day-plan')?.dataset.date || $('#target-date')?.value || localDay()
-  function preview(job, quote) {
-    const { payload: q, sources, limits, capacity } = job
-    const next = Strategy.shift(q.date, 1)
-    const existing = DayView.get(next)
-    const tomorrow = q.date === q.today ? '明天' : next
-    const datePicker = $('#target-date')
-    const enough = !quote || quote.available >= quote.quote.cnyUpper
-    let index = 0
-    const display = (x) => x.map((t) => t.start + '–' + t.end).join('、')
-    const model = ModelClient.options.find(([m]) => m === q.model)[1]
-    modal(
-      '确认本次规划',
-      `<section class="send-preview plan-preview">
-   <h3>${esc(DayView.dateText(q.date, true))}　·　${esc(model)}</h3>
-   <p>${job.reuse ? '本次沿用已整理的课程。发送目录摘要、个人安排和所列记录，不重发课程原件。' : '三步定制和下面列出的记录会一起交给 DeepSeek。原文件保存在浏览器，只发选中的内容。'}</p>
-   ${capacity.reason ? `<div class="plan-no-window"><strong>${esc(capacity.reason)}</strong><p>继续生成可能只整理课程和资料，仍会产生 API 费用。可以先修改时间，或换一天核对。</p>${next <= '9999-12-20' ? `<button type="button" id="try-next-date" class="btn">${existing ? '查看' + tomorrow + '的已有计划' : datePicker ? '改为预览' + tomorrow : '看看' + tomorrow} →</button>` : ''}</div>` : ''}
-   ${
-     quote
-       ? `<div class="result"><b>单次预留 ¥${quote.quote.cnyUpper.toFixed(5)}</b>　可用 ¥${quote.available.toFixed(5)}
-    <p class="sub">按最大发送量与 ${q.maxTokens} 个输出 tokens 保守估算。实际账单以服务商为准。只调用一次，出错不会自动重试。</p></div>`
-       : '<div class="result">资料已在本机整理。设置自己的 DeepSeek API 密钥后可查看本次预估费用。</div>'
-   }
-   ${!enough ? '<p class="danger">剩余预算不足，请缩小资料范围、降低输出上限或更换会话。</p>' : ''}
-   ${job.warnings.map((w) => `<p class="src-warning">${esc(w)}</p>`).join('')}
-   ${job.redacted ? '<p class="src-warning">已遮住文本中的疑似凭据。发送前请核对原图与节选。</p>' : ''}
-   ${q.images.length ? '<p class="src-warning">附图不会自动遮挡个人信息，请检查后再发送。</p>' : ''}
-   <div class="review-times"><b>本机初步识别</b>　最早从 ${esc(q.after)} 安排
-     ${limits.available.length ? '<p>可以学习　' + esc(display(limits.available)) + '</p>' : ''}
-     ${limits.blocked.length ? '<p>不排学习　' + esc(display(limits.blocked)) + '</p>' : ''}
-     ${limits.timetable?.blocked.length ? '<p>其中课表附件占用　' + esc(display(limits.timetable.blocked)) + '</p>' : ''}
-     ${limits.maxDaily != null ? '<p>每天最多 ' + limits.maxDaily + ' 分钟</p>' : ''}
-     ${limits.maxSession != null ? '<p>每段最多 ' + limits.maxSession + ' 分钟</p>' : ''}
-     ${limits.minBreak != null ? '<p>两段之间至少休息 ' + limits.minBreak + ' 分钟</p>' : ''}
-     ${job.fixed?.length ? '<p>这次重排保留　' + esc(display(job.fixed)) + '</p>' : ''}
-     <small>这里只列出已识别的明确时间。云端还会分析你的描述和下方选段。</small>
-   </div>
-   ${capacity.available.length && display(capacity.available) !== display(limits.available) ? '<p class="sub">扣除已过时间、已保留的安排和相关休息后，可用 ' + esc(display(capacity.available)) + '。</p>' : ''}
-   ${limits.warnings.map((w) => `<p class="src-warning">${esc(w)}</p>`).join('')}
-   ${line('作息与时间', q.schedule, true)}${line('课程与目标', q.courses, true)}${line('个人偏好', q.preferences, true)}${line('本轮调整 · 写于 ' + job.adjustedOn, q.adjust, true)}
-   ${line('复盘、时间约束与材料目录 · ' + q.evidence.length + ' 字', q.evidence)}
-   ${sources.length ? `<h3>资料 · ${sources.length} 个片段，${q.images.length} 张图</h3>` : ''}
-   ${sources.map((s) => `<details ${s.image ? 'open' : ''}><summary>${esc(s.id + ' · ' + s.label)} ${s.image ? '附图' : s.text.length + ' 字'}</summary>${s.image ? `<img src="${q.images[index++]}" alt="${esc(s.label)}">` : `<pre class="source-text">${esc(s.text)}</pre>`}</details>`).join('')}
-   <div class="actions confirm-plan-actions"><button class="btn primary" type="button" id="confirm-plan">${!quote ? '设置 DeepSeek 并查看费用' : !enough ? '管理会话预算' : '确认付费并生成一次'}</button>${button('返回修改', 'close')}</div></section>`,
-    )
-    const later = $('#try-next-date')
-    if (later)
-      later.onclick = async () => {
-        close()
-        if (existing || !datePicker || !datePicker.isConnected) return navigate('today/' + next)
-        datePicker.value = next
-        datePicker.dispatchEvent(new Event('input', { bubbles: true }))
-        await start(next, false)
-      }
-    $('#confirm-plan').onclick = async (e) => {
-      e.currentTarget.disabled = true
-      close()
-      if (!quote || !enough) {
-        try {
-          await Studio.connect(() => start(q.date, !!job.reuse))
-        } catch (err) {
-          fail(err.message)
+
+  async function checkpoint(value, purpose = 'plan') {
+    if (!labDB) return
+    try {
+      const tx = labDB.transaction('study', 'readwrite')
+      const shelf = tx.objectStore('study')
+      if (value === undefined) {
+        const saved = await asRequest(shelf.get(courseCheckpointKey))
+        if (!saved) return
+        if (!(saved.expires > Date.now())) {
+          shelf.delete(courseCheckpointKey)
+          await finished(tx)
+          return
         }
-        return
+        return (saved.purpose || 'plan') === purpose ? saved.cache : undefined
       }
-      await generate(job, quote.ticket)
+      if (value === null) shelf.delete(courseCheckpointKey)
+      else shelf.put({ purpose, cache: value, expires: Date.now() + 7 * 86400000 }, courseCheckpointKey)
+      await finished(tx)
+      return true
+    } catch {
+      if (value) toast('本机断点空间不足，继续整理当前资料。')
+      return false
     }
   }
-  async function start(date, reuse = $('#reuse-catalog')?.checked) {
-    if (locked) return fail('当前页面已停止写入，请先导出副本并刷新。')
-    if (running || preparing || Studio.busy()) return fail('还有一次生成或资料处理正在进行，请稍后再试。')
-    if (!Strategy.dayOK(date) || date < localDay()) return fail('日期已过，请切回今天。')
-    const source = data.planner,
-      profile = structuredClone(source.profile)
-    const existing = Strategy.reusable(source),
-      catalogue = reuse ? existing : null
-    const current = location.hash
-    const button = $('#step-next') || $('.plan-cta')
-    if (!button) return
-    const label = button.textContent
-    preparing = true
-    button.disabled = true
-    button.textContent = '整理资料中…'
-    fail('')
-    try {
-      const calendar = await Sources.schedule(profile, date)
-      const materials = catalogue
-        ? {}
-        : await Sources.collect(profile.materials, '目录 章节 公式 内容提要 学习目标 ' + profile.courses, {
-            purpose: 'course',
-          })
-      const pick = Strategy.bundle(calendar, materials)
-      const job = Strategy.request({
-        profile,
-        date,
-        clockSlot: StudyClock.slot(date),
-        calendarBusy: calendar.busy,
-        today: localDay(),
-        days: source.days,
-        priorCourses: existing?.courses || [],
-        reuse: catalogue,
-        studyHistory: profile.includeLearning ? Strategy.learning(data.spaces, date) : [],
-        model: data.model,
-        adjust: source.adjustments[date] || '',
-        adjustedOn: source.adjustmentDates?.[date] || localDay(),
-        ...pick,
-      })
-      job.warnings = pick.warnings
-      job.path = current
-      job.book = source
-      let quote
-      if ((await ModelClient.session()).connected) quote = await ModelClient.quote(job.payload)
-      if (button.isConnected && location.hash === current && selectedDate() === date) preview(job, quote)
-    } catch (e) {
-      fail(e.message)
-    } finally {
-      preparing = false
-      button.disabled = false
-      button.textContent = label
+  async function resumeOptions(purpose) {
+    const job = running
+    return {
+      cache: await checkpoint(undefined, purpose),
+      onCheckpoint: (value) => checkpoint(value, purpose),
+      onRetained: () => {
+        job.retained = (job.retained || 0) + 1
+      },
     }
+  }
+  function info(text, detail = '') {
+    if (!running) return
+    running.message = text
+    running.detail = detail
+    const t = $('#plan-progress'),
+      status = $('#plan-live-detail')
+    if (t) t.textContent = text
+    if (status) status.textContent = detail
   }
   function showLive() {
-    if (!running) return
     const panel = $('#plan-live')
-    if (!panel) return
-    panel.innerHTML = `<section class="card generation" tabindex="-1"><div class="row"><div><h2>正在安排 ${esc(running.payload.date)}</h2><p id="plan-progress" class="sub" role="status">${esc(running.message)}</p></div>
-      <button class="btn" id="plan-stop" type="button">停止</button></div><div class="meter"><b></b></div></section>`
-    $('#plan-stop').onclick = () => running?.controller.abort()
-    for (const f of document.querySelectorAll('#adjust-plan, #custom-form')) f.inert = true
+    if (!running || !panel) return
+    panel.innerHTML = `<section class="card generation course-live" tabindex="-1">
+      <div class="row"><div><h2>${esc(running.title)}</h2><p id="plan-progress" class="sub" role="status">${esc(running.message)}</p></div>
+      <button class="btn" id="plan-stop" type="button">停止</button></div>
+      <div class="meter"><b></b></div><small id="plan-live-detail">${esc(running.detail || '')}</small></section>`
+    $('#plan-stop').onclick = () => {
+      running?.controller.abort()
+      info('正在停止，已完成的原页整理会保留。')
+    }
+    for (const f of document.querySelectorAll('#adjust-plan,#custom-form')) f.inert = true
   }
-  function status() {
-    if (!running) return
-    const v = $('#plan-progress')
-    if (v) v.textContent = running.message
+  async function execute(title, work, resume) {
+    if (locked) return fail('当前页面已停止写入，请先导出副本并刷新。')
+    if (running || preparing || Studio.busy()) return fail('还有一次生成或资料处理正在进行，请稍后再试。')
+    const path = location.hash,
+      origin = $('#plan-live')
+    preparing = true
+    fail('')
+    try {
+      const status = await ModelClient.session()
+      if (path !== location.hash) return
+      if (!status.connected) {
+        preparing = false
+        return await Studio.connect(resume)
+      }
+      const controller = new AbortController(),
+        signal = controller.signal
+      const source = data.planner,
+        model = data.model,
+        today = localDay()
+      const signature = JSON.stringify(source.profile)
+      const check = () => {
+        signal.throwIfAborted()
+        if (
+          locked ||
+          source !== data.planner ||
+          JSON.stringify(source.profile) !== signature ||
+          data.model !== model
+        )
+          throw Error('资料或设置发生变化，已停止本次生成。旧记录保持不变。')
+        if (today !== localDay()) throw Error('本机已跨日，已保留原计划。请按今天的时间重新安排。')
+      }
+      running = { title, controller, message: '正在整理资料…' }
+      preparing = false
+      showLive()
+      origin?.scrollIntoView({ block: 'center' })
+      const usage = { model, usage: { input: 0, output: 0 }, cny: 0, requests: 0 }
+      function account(metadata) {
+        if (!metadata) return
+        usage.requests++
+        usage.cny += metadata.cny || 0
+        for (const k of ['input', 'output']) usage.usage[k] += metadata.usage?.[k] || 0
+      }
+      async function invoke(payload) {
+        check()
+        const quote = await ModelClient.quote(payload)
+        check()
+        const stage = running.message
+        info(stage, '正在等候 DeepSeek…')
+        try {
+          const result = await ModelClient.generate(payload, quote.ticket, signal, (ev) => {
+            if (ev.type === 'progress' && running?.controller === controller && !signal.aborted)
+              info(stage, 'DeepSeek 已返回 ' + ev.chars + ' 字符，完成后会自动核对。')
+          })
+          account(result.metadata)
+          check()
+          return result
+        } catch (error) {
+          // A provider may charge for an incomplete result before the client
+          // retries a shorter date range or splits a set of source pages.
+          account(error.metadata)
+          throw error
+        }
+      }
+      const profile = structuredClone(source.profile)
+      const catalogOptions = { profile, model, signal, invoke, onProgress: info }
+      const result = await work({
+        source,
+        profile,
+        model,
+        signal,
+        invoke,
+        today,
+        catalogOptions,
+        check,
+        usage,
+      })
+      check()
+      PlanStore.validate(result.next)
+      Object.assign(source, result.next)
+      running = null
+      $('#plan-live')?.replaceChildren()
+      const stored = save()
+      if (result.date) showResult(result.date, origin, path, result.dates)
+      else if (path === location.hash) {
+        if (result.route) navigate(result.route)
+        else render()
+      }
+      if (await stored) {
+        await checkpoint(null)
+        toast(result.message)
+      }
+    } catch (error) {
+      let message = running?.controller.signal.aborted
+        ? '已停止，原有课表和输入都已保留，停止前的调用可能已计费。'
+        : error.message
+      if (running?.retained)
+        message +=
+          ' 本机已保存 ' +
+          running.retained +
+          ' 批资料的整理结果。保持资料和设置不变，再次生成会自动跳过已完成的批次。'
+      $('#plan-live')?.replaceChildren()
+      if (path === location.hash) fail(message)
+      else toast(message)
+    } finally {
+      running = null
+      preparing = false
+      for (const f of document.querySelectorAll('#adjust-plan,#custom-form')) f.inert = false
+    }
+  }
+  async function organize(params, force = false) {
+    const { source, profile, catalogOptions } = params
+    if (!profile.materials.selection.length) return { courses: [], sources: [], warnings: [] }
+    const existing = Strategy.reusable(source)
+    if (
+      existing?.edition === 2 &&
+      !force &&
+      existing.profile.preferences === profile.preferences &&
+      Sources.privacyKey?.(profile) === Sources.privacyKey?.(existing.profile)
+    ) {
+      info('已找到这些资料的课程目录，正在核对作息。')
+      return {
+        ...existing,
+        warnings: existing.coverage?.review
+          ? ['还有 ' + existing.coverage.review + ' 页资料待核对，可在公式手册补提。']
+          : [],
+      }
+    }
+    const result = await CatalogFlow.run({
+      ...catalogOptions,
+      ...(await resumeOptions(force ? 'refresh' : 'plan')),
+    })
+    if (!result.courses.length)
+      throw Error(result.warnings?.[0] || '没有读到可用的课程章节，请核对原始资料。')
+    return result
+  }
+  async function start(date, options = {}) {
+    if (!Strategy.dayOK(date) || date < localDay()) return fail('日期已过，请切回今天。')
+    const period = options.period || { start: date, end: date }
+    const dates = Program.dates(period)
+    if (!dates.length || dates[0] !== date) return fail('请选择有效的开始日期。')
+    return execute(
+      '正在安排 ' + dates.length + ' 天课程',
+      async (params) => {
+        const { profile, source, signal, today, model, invoke, check, usage } = params
+        const stamp = () =>
+          JSON.stringify(
+            dates.map((date) => {
+              const d = source.days.find((v) => v.date === date)
+              return [
+                date,
+                d?.id,
+                d?.pins,
+                d?.slots.map((t) => [t.id, t.feedback]),
+                source.adjustments[date],
+                StudyClock.slot(date),
+                Strategy.startedSlots(data.spaces, date),
+              ]
+            }),
+          )
+        const initial = stamp()
+        const calendar = await Sources.schedule(profile, date)
+        const pick = Strategy.bundle(calendar)
+        const calendars = profile.calendar.selection.filter((s) =>
+          data.docs.some(
+            (d) => s.id === d.id && (d.meta?.kind === 'calendar' || /\.ics$/i.test(d.file || '')),
+          ),
+        )
+        if (pick.images.length && model === 'deepseek-v4-pro')
+          throw Error('课表含图片，请选择支持看图的 DeepSeek Flash。')
+        const busyByDay = new Map([[date, calendar.busy || []]])
+        const catalog = await organize(params)
+        const refresh = (job) => {
+          check()
+          const now = Strategy.earliest(job.payload.date, today)
+          return now > job.payload.after
+        }
+        async function jobFor(day, state) {
+          check()
+          if (!busyByDay.has(day)) {
+            const events = []
+            for (const s of calendars) {
+              const item = await Sources.calendarFor(s.id, day)
+              events.push(...item.busy.map((t) => ({ start: t.start, end: t.end, label: '日历占用' })))
+            }
+            busyByDay.set(day, events)
+          }
+          const job = Strategy.request({
+            profile,
+            date: day,
+            today,
+            clockSlot: StudyClock.slot(day),
+            calendarBusy: busyByDay.get(day),
+            days: state.days,
+            priorCourses: catalog.courses,
+            reuse: catalog,
+            model,
+            ...pick,
+            started: Strategy.startedSlots(data.spaces, day),
+            studyHistory: profile.includeLearning ? Strategy.learning(data.spaces, day) : [],
+            adjust: state.adjustments[day] || '',
+            adjustedOn: state.adjustmentDates?.[day] || today,
+          })
+          job.program = true
+          job.warnings = pick.warnings.filter((w) => !w.startsWith('本机读取日历'))
+          return job
+        }
+        let prepared = await Program.arrange({
+          book: source,
+          period,
+          catalog,
+          signal,
+          jobFor,
+          invoke,
+          onProgress: info,
+          refresh,
+        })
+        check()
+        if (initial !== stamp() || Strategy.earliest(date, today) > prepared.asOf)
+          prepared = await prepared.synchronize(source)
+        const next = prepared.book
+        // Keep unrelated drafts and preferences that changed on other pages.
+        next.step = source.step
+        if (next.targetDate === date) next.targetDate = ''
+        next.adjustments = { ...source.adjustments }
+        next.adjustmentDates = { ...source.adjustmentDates }
+        for (const d of prepared.days) {
+          delete next.adjustments[d.date]
+          delete next.adjustmentDates[d.date]
+          if (options.parent) d.period = options.parent
+          delete d.metadata
+        }
+        prepared.days[0].metadata = usage
+        next.last = date
+        return {
+          next,
+          date,
+          dates,
+          message:
+            '已保存 ' +
+            dates.length +
+            ' 天课表 · ' +
+            prepared.days.reduce((n, d) => n + d.slots.length, 0) +
+            ' 节课',
+        }
+      },
+      () => start(date, options),
+    )
+  }
+  function installCatalog(source, result, profile, date) {
+    const next = Program.candidate(source)
+    const { courses, sources, coverage } = result
+    const id = uid()
+    const record = { id, date, profile: structuredClone(profile), courses, sources, coverage, edition: 2 }
+    next.catalogs.push(record)
+    Object.assign(next, { courses, sources, current: id })
+    return next
+  }
+  async function reindex() {
+    if (!data.planner.profile.materials.selection.length) return navigate('custom/courses')
+    return execute(
+      '重新整理课程资料',
+      async (params) => {
+        const result = await organize(params, true)
+        const next = installCatalog(params.source, result, params.profile, params.today)
+        return {
+          next,
+          route: 'courses',
+          message: '已核对 ' + result.coverage.pages + ' 页或片段 · ' + result.coverage.formulas + ' 条公式',
+        }
+      },
+      reindex,
+    )
+  }
+  async function enrich(options) {
+    return execute(
+      '正在核对本章公式',
+      async ({ source, catalogOptions }) => {
+        if (!source.catalogs.includes(options.catalog)) throw Error('目录已变化，请重新打开这个章节。')
+        const result = await CatalogFlow.enrich({
+          ...catalogOptions,
+          ...options,
+          ...(await resumeOptions('chapter')),
+        })
+        const current = options.catalog
+        result.coverage = {
+          ...(current.coverage || {}),
+          formulas: result.courses.reduce((n, c) => n + c.formulas.length, 0),
+          indexed: result.sources.filter((s) => s.catalogStatus === 'indexed').length,
+          review: result.sources.filter((s) => s.catalogStatus === 'review').length,
+        }
+        const next = installCatalog(source, result, current.profile, current.date)
+        const isArchive = current.id !== source.current
+        if (isArchive)
+          Object.assign(next, { courses: source.courses, sources: source.sources, current: source.current })
+        const route = isArchive
+          ? 'courses/' + options.courseIndex + '/' + options.chapterIndex + '/' + next.catalogs.at(-1).id
+          : undefined
+        return {
+          next,
+          route,
+          message: result.added ? '已补入 ' + result.added + ' 条公式。' : '核对完成，暂无新的可核实公式。',
+        }
+      },
+      () => enrich(options),
+    )
   }
   // Switch only the page which started the request. Students can continue
   // entering progress on a different day while a plan is being generated.
-  function showResult(date, origin, path) {
+  function showResult(date, origin, path, dates = [date]) {
     const panel = $('#plan-live')
     if (!panel) return
-    const sameDate = $('#day-plan')?.dataset.date === date
+    const visibleDate = $('#day-plan')?.dataset.date
+    const sameDate = dates.includes(visibleDate)
     const here = origin === panel && location.hash === path && !$('#dialog')?.open
     if (!sameDate) {
       if (here) return navigate('today/' + date)
@@ -18831,7 +23003,7 @@ const Planner = (() => {
     const el = document.activeElement
     const field = el?.dataset.feedback
     const id = field && el.closest('[data-slot]')?.dataset.slot
-    if (!id) return here ? navigate('today/' + date) : render()
+    if (!id) return here ? navigate('today/' + visibleDate) : render()
     const selected =
       el.tagName === 'TEXTAREA' ? [el.selectionStart, el.selectionEnd, el.selectionDirection] : null
     const top = el.getBoundingClientRect().top,
@@ -18847,65 +23019,11 @@ const Planner = (() => {
     window.scrollBy(0, input.getBoundingClientRect().top - top)
   }
 
-  async function generate(job, ticket) {
-    if (running || locked || job.book !== data.planner) return fail('学习空间发生了变化，请重新预览。')
-    const { date, today } = job.payload
-    if (today !== localDay()) return fail('本地日期已改变。请按最新日期重新预览。')
-    const controller = new AbortController()
-    running = { ...job, controller, message: 'DeepSeek 正在读取作息、课程和记录。请保持此标签页打开。' }
-    showLive()
-    const origin = $('#plan-live')
-    origin?.scrollIntoView({ block: 'center' })
-    let success = false
-    try {
-      const ev = await ModelClient.generate(job.payload, ticket, controller.signal, (part) => {
-        if (part.type === 'progress' && running) {
-          running.message = '已收到 ' + part.chars + ' 个字符，计划完成后将检查时间冲突和资料出处。'
-          status()
-        }
-      })
-      if (job.book !== data.planner || locked)
-        throw Error('当前学习空间在生成期间发生变化。计划未写入，请先导出本页副本。')
-      const after = localDay() === today ? Strategy.earliest(date, today) : job.payload.after
-      const update = Strategy.resolve(
-        data.planner,
-        job,
-        ev,
-        after > job.payload.after ? after : job.payload.after,
-      )
-      const candidate = {
-        ...data.planner,
-        history: [...data.planner.history],
-        catalogs: [...data.planner.catalogs],
-        adjustments: { ...data.planner.adjustments },
-        adjustmentDates: { ...data.planner.adjustmentDates },
-      }
-      Strategy.commit(candidate, update)
-      PlanStore.validate(candidate)
-      Object.assign(data.planner, candidate)
-      if (data.planner.targetDate === date) delete data.planner.targetDate
-      running = null
-      success = true
-      const pending = save()
-      showResult(date, origin, job.path)
-      const stored = await pending
-      if (stored) toast('已保存 ' + date + ' 的计划和资料出处。')
-    } catch (e) {
-      const message = controller.signal.aborted
-        ? '已停止。保留原计划和输入。中断前用量可能已计费。'
-        : e.message
-      if (!success && $('#plan-live')) $('#plan-live').replaceChildren()
-      if (origin === $('#plan-live') && location.hash === job.path) fail(message)
-      else toast(message)
-    } finally {
-      if (running?.controller === controller) running = null
-      if (!running) for (const f of document.querySelectorAll('#adjust-plan, #custom-form')) f.inert = false
-    }
-  }
   function attachLinks(s, catalog, refs) {
     const docs = new Map()
+    const byRef = new Map(catalog.sources.filter((s) => s.role !== 'schedule').map((s) => [s.id, s]))
     for (const id of refs) {
-      const item = catalog.sources.find((s) => s.role !== 'schedule' && s.id === id)
+      const item = byRef.get(id)
       if (!item) continue
       const doc = data.docs.find((d) => d.id === item.sourceId)
       if (!doc) continue
@@ -18914,8 +23032,21 @@ const Planner = (() => {
       set.pages.add(item.page)
       if (item.image) set.images.add(item.page)
     }
+    function spans(set) {
+      const a = [...set].sort((x, y) => x - y)
+      const ranges = []
+      for (let i = 0; i < a.length; i++) {
+        const start = a[i]
+        while (a[i + 1] === a[i] + 1) i++
+        ranges.push(start === a[i] ? String(start) : start + '-' + a[i])
+      }
+      const text = ranges.join(',')
+      if (text.length > 2000) throw Error('该课的来源页码过于分散，请先在课程中选择更具体的章节。')
+      return text
+    }
+    if (docs.size > 50) throw Error('所选章节涉及超过 50 份附件，请分章学习。')
     for (const v of docs.values())
-      s.selection.push({ id: v.id, range: [...v.pages].join(','), pictures: [...v.images].join(',') })
+      s.selection.push({ id: v.id, range: spans(v.pages), pictures: spans(v.images) })
     return docs.size
   }
   async function learn({
@@ -18924,6 +23055,7 @@ const Planner = (() => {
     question = '',
     refs = [],
     mode = 'study',
+    auto = false,
     prior,
     slotId,
     planDate,
@@ -18949,15 +23081,29 @@ const Planner = (() => {
     const n = attachLinks(s, catalog, chosen)
     const pref = (catalog.profile || data.planner.profile).preferences.trim()
     // Never append the timetable, daily feedback from other tasks or unrelated courses here.
-    if (pref)
-      s.profile = Outbound.redact(s.profile + '\n' + pref)
-        .trim()
-        .slice(0, 500)
+    if (pref) s.preferences = Outbound.redact(pref).slice(0, 30000)
     data[property] = StudyBook.mergeDrafts(s, prev)
-    await save()
+    const draft = data[property],
+      here = location.hash
+    if (!(await save()) || here !== location.hash || data[property] !== draft) return
     navigate(mode === 'experiment' ? 'sim' : 'study')
     if (chosen.length && !n) toast('原附件已不在知识库。请核对材料后再发送。')
+    else if (auto) await Studio.beginLesson()
     else if (question.length > 2400) toast('问题较长，已带入前 2400 字，可在发送前修改。')
+  }
+  async function learnSlot(date, id) {
+    const d = DayView.get(date),
+      s = d?.slots.find((v) => v.id === id)
+    if (!s) return fail('这节课已更新，请重新打开课表。')
+    const room = data.spaces
+      .filter((v) => !v.archived && v.slotId === id && v.planDate === date && v.mode !== 'experiment')
+      .sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated))[0]
+    if (room) return navigate('studio/' + room.id + '/' + room.active)
+    try {
+      await learn(DayView.lesson(d, s))
+    } catch (e) {
+      fail(e.message)
+    }
   }
   async function restoreDraft(s) {
     const drafts = s.drafts || []
@@ -19000,7 +23146,10 @@ const Planner = (() => {
     mount,
     learn,
     restoreDraft,
-    busy: () => !!running,
+    learnSlot,
+    enrich,
+    reindex,
+    busy: () => !!running || preparing,
   }
 })()
 
@@ -19051,7 +23200,6 @@ const pages = [
   ['courses', 'book', '我的课程'],
   ['library', 'folder', '个人知识库'],
   ['formulas', 'sigma', '公式手册'],
-  ['sim', 'pulse', '交互仿真'],
   ['studio', 'wave', '我的研习'],
   ['review', 'check', '复习与订正'],
   ['journal', 'bars', '学习记录'],
@@ -19091,11 +23239,11 @@ function toast(x) {
   session.toast = setTimeout(() => t.classList.remove('on'), 4200)
 }
 const brand = () =>
-    `<a href="#intro" class="brand" aria-label="理工研习室简介"><span class="logo">${ico('orbit')}</span><span><strong>理工研习室</strong><small>V1.0 · 个人学习与实验空间</small></span></a>`
+  `<a href="#intro" class="brand" aria-label="理工研习室简介"><span class="logo">${ico('orbit')}</span><span><strong>理工研习室</strong><small>V2.0 · 个人研习空间</small></span></a>`
 const themeButton = () =>
   `<button class="btn plain" data-act="theme" aria-label="切换主题" title="切换主题">${ico(data.theme === 'dark' ? 'sun' : 'moon')}</button>`
 function shell(page) {
-  const active = page === 'study' ? 'studio' : page
+  const active = ['study', 'sim'].includes(page) ? 'studio' : page
   const simple = page === 'intro' || page === 'custom'
   $('.shell').classList.toggle('simple', simple)
   $('.shell').dataset.page = page
@@ -19107,7 +23255,7 @@ function shell(page) {
       `<nav aria-label="主要导航">${[
         ['日程', 0, 2],
         ['课程与资料', 2, 5],
-        ['学习与实验', 5, 9],
+        ['研习与复习', 5, 8],
       ]
         .map(([g, a, b]) => '<div class="group">' + g + '</div>' + pages.slice(a, b).map(nav).join(''))
         .join(
@@ -19117,8 +23265,8 @@ function shell(page) {
   const tools = `<div class="headtools">${page === 'custom' ? '<a class="btn plain" href="#' + (data.planner.days.length ? openPlan() : 'intro') + '">保存并退出</a>' : data.planner.days.length ? '<a class="btn plain" href="#' + openPlan() + '">打开计划</a>' : ''}<button class="btn plain connect" aria-label="DeepSeek 设置" data-room="connect">${ico('nodes')}<span>DeepSeek 设置</span></button>${themeButton()}</div>`
   $('#top').innerHTML = simple
     ? `<div class="intro-bar">${brand()}${tools}</div>`
-    : `<div class="headtools"><button class="btn menu" data-act="menu" aria-label="打开导航">${ico('menu')}</button><span class="headtitle">${esc(label)}</span></div><div class="headtools"><a class="btn plain" href="#study">${ico('plus')}开始研习</a><button class="btn searchBtn" data-act="search" aria-label="全局搜索">${ico('search')}<span>搜索个人空间</span><kbd class="key">Ctrl K</kbd></button>${themeButton()}</div>`
-  document.title = '理工研习室 V1.0' + (simple ? (page === 'custom' ? ' · 私人定制' : '') : ' · ' + label)
+    : `<div class="headtools"><button class="btn menu" data-act="menu" aria-label="打开导航">${ico('menu')}</button><span class="headtitle">${esc(label)}</span></div><div class="headtools"><a class="btn plain" href="#study">${ico('plus')}自由研习</a><button class="btn searchBtn" data-act="search" aria-label="全局搜索">${ico('search')}<span>搜索个人空间</span><kbd class="key">Ctrl K</kbd></button>${themeButton()}</div>`
+  document.title = '理工研习室 V2.0' + (simple ? (page === 'custom' ? ' · 私人定制' : '') : ' · ' + label)
 }
 function render() {
   Studio.unmount()
@@ -19236,7 +23384,7 @@ async function act(v) {
        <h3>从电脑接着学</h3>
        <p>在原设备的「存储与备份」中导出完整备份，通过自己的安全渠道传到手机。点下方「导入备份」，选择 JSON 或 .ligong 文件合并记录。</p>
        <p class="sub">记录只在当前浏览器中保存，不会自动同步。有些手机的主屏幕入口使用独立存储，建议先添加入口，再导入资料。临时密钥需在当前页面自行填写。</p>
-       <div class="actions">${button('导入备份','import','primary')}${button('存储与备份','settings')}</div></div>`,
+       <div class="actions">${button('导入备份', 'import', 'primary')}${button('存储与备份', 'settings')}</div></div>`,
     )
   if (a === 'import' && (Planner.busy() || Studio.busy())) return toast('请先等当前生成结束，再合并备份。')
   if (a === 'import')

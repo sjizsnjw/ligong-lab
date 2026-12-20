@@ -70,33 +70,70 @@
   // one date. An optional numeric daily ceiling is always kept as a hard cap.
   function rhythm(profile, date, today, adjust = '', adjustedOn = today) {
     const detect = cadence().pacing
+    // A statement about one subject must not cap every course. Only adopt
+    // standalone daily limits or a clearly marked combined limit here.
+    const courseLimits = String(profile.courses || '')
+      .normalize('NFKC')
+      .split(/[。;\n]+/)
+      .flatMap((sentence) => {
+        const t = sentence.replace(/\s/g, '')
+        if (/比如|例如|举例|假如|如果|示例|希望|尽量|建议|喜欢|例外|除外|[?？]/.test(t)) return []
+        const all =
+          /(?:^|,)(?:所有|全部|各)(?:课程|学科|科目|门课)(?:加起来|合计|总计|一共|共用)?[:，,]?((?:每天|每日|一天|单日).*)$/.exec(
+            t,
+          )
+        if (all) return [all[1]]
+        if (/^(?:每天|每日|一天|单日)/.test(t)) return [t]
+        const total = /,((?:每日|每天|一天|单日)(?:合计|一共|总共|累计|总计).*)$/.exec(t)
+        return total ? [total[1]] : []
+      })
+      .join('。')
     const parts = detect
       ? [
-          detect(profile.schedule, date, profile.anchor || today),
-          detect(profile.preferences, date, profile.preferredOn || today),
-          detect(adjust, date, adjustedOn),
+          detect(profile.schedule, date, profile.anchor || today, { includeMinimum: true }),
+          detect(courseLimits, date, profile.courseOn || today, { includeMinimum: true }),
+          detect(profile.preferences, date, profile.preferredOn || today, { includeMinimum: true }),
+          detect(adjust, date, adjustedOn, { includeMinimum: true }),
         ]
       : []
     const values = { maxSession: null, minBreak: null, maxDaily: null }
     const notes = new Set()
     for (const entry of parts) {
       for (const msg of entry.warnings || []) notes.add(msg)
+      if (entry.minSession != null) values.minSession = entry.minSession
+      if (entry.maxSessions != null) values.maxSessions = entry.maxSessions
       for (const k of Object.keys(values)) if (entry[k] != null) values[k] = entry[k]
     }
     if (profile.maxMinutes != null) {
       if (values.maxDaily > profile.maxMinutes) notes.add('文字中的总时长高于已设上限，保留较短的每日上限。')
       values.maxDaily = Math.min(values.maxDaily ?? 1440, profile.maxMinutes)
     }
+    if (values.minSession != null && values.maxSession != null && values.minSession > values.maxSession)
+      notes.add('不同描述给出的单次时长要求相互冲突，请核对作息和学习偏好。')
     return { ...values, warnings: [...notes] }
   }
-  function pinnedDays(days, date, clockSlot) {
+  function startedSlots(rooms, date) {
+    return [
+      ...new Set(
+        rooms
+          .filter(
+            (r) =>
+              !r.archived && r.mode !== 'experiment' && r.slotId && r.planDate === date && r.runs?.length,
+          )
+          .map((r) => r.slotId),
+      ),
+    ]
+  }
+  function pinnedDays(days, date, clockSlot, started = []) {
     return days.map((d) =>
-      d.date !== date || (!d.pins?.length && !clockSlot)
+      d.date !== date || (!d.pins?.length && !clockSlot && !started.length)
         ? d
         : {
             ...d,
             slots: d.slots.map((s) =>
-              d.pins?.includes(s.id) || clockSlot === s.id ? { ...s, fixed: true } : s,
+              d.pins?.includes(s.id) || clockSlot === s.id || started.includes(s.id)
+                ? { ...s, fixed: true }
+                : s,
             ),
           },
     )
@@ -159,7 +196,8 @@
     const blocked = [...list('blocked'), ...a.blocked, ...b.blocked, ...c.blocked]
     const warnings = new Set([...a.warnings, ...b.warnings, ...c.warnings])
     const extra =
-      !/(?:只|仅)(?:有|在|能|想|限|安排|放在|于|可以)/.test(adjust) &&
+      !c.exclusive &&
+      !/(?:只|仅)(?:有|在|能|想|限|安排|放在|于|可以|允许|排)/.test(adjust) &&
       adjust
         .split(/[，,。；;！\n]/)
         .some(
@@ -168,8 +206,8 @@
               part,
             ) && /(?:点|[：:]|早晨|清晨|下午|晚上|中午|上午|空闲)/.test(part),
         )
-    const only = /(?:只|仅)(?:有|在|能|想|限|安排|放在|于|可以)|除此以外|其余时间/.test(profile.preferences)
-    let available = hand.length ? hand : [...a.available, ...b.available]
+    const only = b.exclusive || /(?:只|仅)(?:放在|于)|除此以外|其余时间/.test(profile.preferences)
+    let available = hand.length ? hand : a.exclusive ? a.available : [...a.available, ...b.available]
     if (only && b.available.length) {
       const original = hand.length ? hand : a.available
       available = original.length
@@ -212,7 +250,8 @@
       images.push(...(piece.images || []))
       warnings.push(...(piece.warnings || []))
     }
-    if (images.length > 8) throw Error('课表和课程资料合计最多附八张图。请点资料名修改附图范围。')
+    if (images.length > 24 || (materials.images?.length && images.length > 8))
+      throw Error('作息附图最多 24 张，合并课程资料时最多八张图。')
     if (sources.length > 180 || sources.reduce((n, s) => n + s.text.length + s.label.length, 0) > 300000)
       throw Error('本次资料超过 180 个片段或 30 万字。请在课表或课程资料中缩小页码范围。')
     return { sources, images, warnings }
@@ -415,6 +454,22 @@
       refs.join('\n')
     )
   }
+  // A continuous opening may have several sources and labels. Treat touching
+  // boundaries as continuous when measuring a session's minimum length.
+  function continuous(raw) {
+    const result = []
+    for (const r of [...raw].sort((a, b) => a.start.localeCompare(b.start))) {
+      const item = result.at(-1)
+      if (!item || item.end < r.start) {
+        result.push({ ...r })
+        continue
+      }
+      if (r.end > item.end) item.end = r.end
+      if (r.label && item.label !== r.label)
+        item.label = [item.label, r.label].filter(Boolean).join('、').slice(0, 300)
+    }
+    return result
+  }
   // A feasibility check before a paid request. Do not assume that all gaps in
   // a calendar are study hours if no hours have been offered.
   function feasibility({ date, after, days, limits, fixed }) {
@@ -430,24 +485,35 @@
         blocked: limits.blocked,
         available: named ? limits.available : [{ start: '00:00', end: '24:00' }],
         minBreak: limits.minBreak,
+        minSession: limits.minSession,
         maxSession: limits.maxSession,
+        maxSessions: limits.maxSessions,
         maxMinutes: limits.maxDaily,
       },
     )
     const reserved = fixed.reduce((sum, s) => sum + duration(s), 0)
     const left = limits.maxDaily == null ? null : Math.max(0, Math.floor(limits.maxDaily) - reserved)
-    const intervals = report.available
+    const leftSessions = limits.maxSessions == null ? null : Math.max(0, limits.maxSessions - fixed.length)
+    const intervals = continuous(report.available)
     const reason =
-      left === 0 || limits.maxSession === 0
-        ? '当天的学习时长上限已用完。'
-        : !intervals.length
-          ? after === '24:00'
-            ? '今天已经没有新的排程时间。'
-            : named
-              ? '按当前作息和占用，这一天没有可以新增的学习空档。'
-              : '按已知约束，这一天没有可排的空档。'
-          : ''
-    return { available: reason || !named ? [] : intervals, reason, left, reserved }
+      limits.minSession != null && limits.maxSession != null && limits.minSession > limits.maxSession
+        ? '单次学习的最短时长高于最长时长，需要先核对。'
+        : leftSessions === 0
+          ? '当天的学习次数上限已用完。'
+          : left === 0 || limits.maxSession === 0
+            ? '当天的学习时长上限已用完。'
+            : limits.minSession &&
+                ((left != null && left < limits.minSession) ||
+                  (intervals.length && !intervals.some((r) => duration(r) >= limits.minSession)))
+              ? '没有足够时间连续学习 ' + limits.minSession + ' 分钟。'
+              : !intervals.length
+                ? after === '24:00'
+                  ? '今天已经没有新的排程时间。'
+                  : named
+                    ? '按当前作息和占用，这一天没有可以新增的学习空档。'
+                    : '按已知约束，这一天没有可排的空档。'
+                : ''
+    return { available: reason || !named ? [] : intervals, reason, left, reserved, leftSessions }
   }
   function feedbackBasis(days, date) {
     const since = shift(date, -21)
@@ -497,6 +563,7 @@
     date,
     today,
     clockSlot = null,
+    started = [],
     adjustedOn = today,
     after = earliest(date, today),
     days = [],
@@ -515,7 +582,7 @@
     if (!profile.courses.trim() && !profile.materials.selection.length)
       throw Error('请写下想学的内容，或上传课程资料。')
     if (model === 'deepseek-v4-pro' && images.length) throw Error('本次含图片，请选择 DeepSeek Flash。')
-    const safeDays = pinnedDays(days, date, clockSlot)
+    const safeDays = pinnedDays(days, date, clockSlot, started)
       .filter((d) => d.date <= date && d.date >= shift(date, -21))
       .map((d) => ({
         date: d.date,
@@ -541,6 +608,8 @@
     if (fromFiles.blocked.length || fromFiles.available.length) limits.timetable = fromFiles
     const pace = rhythm(profile, date, today, adjust, adjustedOn)
     Object.assign(limits, { maxSession: pace.maxSession, minBreak: pace.minBreak, maxDaily: pace.maxDaily })
+    if (pace.maxSessions != null) limits.maxSessions = pace.maxSessions
+    if (pace.minSession != null) limits.minSession = pace.minSession
     limits.warnings.push(...pace.warnings)
     // Merge local calendar constraints without retaining event metadata.
     for (const item of [...calendarBusy].sort((a, b) => a.start.localeCompare(b.start))) {
@@ -588,7 +657,13 @@
           s.start + '–' + s.end + ' 的保留时段与当前占用重叠。请核对记录，未开始的固定安排可先解除固定。',
         )
     }
-    const capacity = feasibility({ date, after, days: pinnedDays(days, date, clockSlot), limits, fixed })
+    const capacity = feasibility({
+      date,
+      after,
+      days: pinnedDays(days, date, clockSlot, started),
+      limits,
+      fixed,
+    })
     const courseSources = sources
       .filter((s) => s.role !== 'schedule')
       .map((s) => ({ ...s, label: scrub(s.label), text: scrub(s.text) }))
@@ -624,6 +699,8 @@
           可用: limits.available,
           禁学: limits.blocked,
           学习总分钟上限: limits.maxDaily,
+          每日最多学习次数: limits.maxSessions,
+          单段至少分钟: limits.minSession,
           单段分钟上限: limits.maxSession,
           段间最少休息分钟: limits.minBreak,
         }),
@@ -687,6 +764,24 @@
     }
     return {
       payload,
+      context: clean(
+        short(
+          [
+            responseContext(days, date, adjust),
+            analysis.summary,
+            '实际进度（未填不算失败）',
+            records
+              .slice(0, 100)
+              .map((r) => JSON.stringify(r))
+              .join('\n')
+              .slice(0, 32000),
+            profile.includeLearning ? studySummary(studyHistory) : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          58000,
+        ),
+      ),
       analysis,
       limits,
       capacity,
@@ -696,6 +791,7 @@
       fixed,
       adjustedOn,
       clockSlot,
+      started,
       feedbackBasis: feedbackBasis(safeDays, date),
       sources: picked,
       profile: structuredClone(profile),
@@ -725,7 +821,7 @@
   function resolve(state, job, ev, after = job.payload.after) {
     const { date, adjust } = job.payload
     const previous = state.days.find((d) => d.date === date)
-    const catalog = uuid(),
+    const catalog = job.archiveId || uuid(),
       now = new Date().toISOString()
     const snapshots = job.reuse?.sources || job.sources
     const allowed = snapshots.filter((s) => s.role !== 'schedule')
@@ -743,27 +839,48 @@
         if (f.chapter && !c.chapters.some((ch) => ch.title === f.chapter)) f.chapter = ''
     }
     const used = new Set()
+    // Keep both identities. A classroom points at the slot ID and its
+    // references point at the catalog used when the lesson was first opened.
+    const reserved =
+      previous?.slots.filter(
+        (s) => frozen(s, after, previous) || job.clockSlot === s.id || job.started?.includes(s.id),
+      ) || []
+    const duplicate = (item) =>
+      job.program &&
+      reserved.some(
+        (s) =>
+          s.start === item.start &&
+          s.end === item.end &&
+          s.course === item.course &&
+          (s.chapter || '') === (item.chapter || '') &&
+          s.title === item.title,
+      )
     const raw = {
       ...ev.plan,
       date,
-      slots: ev.plan.slots.map(({ carryFrom, ...s }) => {
-        const prior =
-          typeof carryFrom === 'string' && /^U(?:[1-9]|1[0-5])$/.test(carryFrom)
-            ? job.pending?.[Number(carryFrom.slice(1)) - 1]
-            : carryFrom
-              ? null
-              : quotedContinuation(s, job.pending)
-        const match =
-          prior &&
-          prior.id &&
-          !used.has(prior.id) &&
-          prior.course === s.course &&
-          (!s.chapter || !prior.chapter || s.chapter === prior.chapter)
-        if (match) used.add(prior.id)
-        const ch = courses.find((c) => c.name === s.course)?.chapters.find((c) => c.title === s.chapter)
-        const refs = job.reuse ? ch?.refs || [] : (s.refs || []).filter((v) => validRefs.has(v))
-        return { ...s, ...(match ? { carryFrom: prior.id } : {}), refs: [...refs] }
-      }),
+      slots: ev.plan.slots
+        .filter((item) => !duplicate(item))
+        .map(({ carryFrom, ...s }) => {
+          const prior =
+            typeof carryFrom === 'string' && /^U(?:[1-9]|1[0-5])$/.test(carryFrom)
+              ? job.pending?.[Number(carryFrom.slice(1)) - 1]
+              : carryFrom
+                ? null
+                : quotedContinuation(s, job.pending)
+          const match =
+            prior &&
+            prior.id &&
+            !used.has(prior.id) &&
+            prior.course === s.course &&
+            (!s.chapter || !prior.chapter || s.chapter === prior.chapter)
+          if (match) used.add(prior.id)
+          const chapters = courses.find((c) => c.name === s.course)?.chapters || []
+          const titles = [s.chapter, ...(s.related || [])]
+          const refs = job.reuse
+            ? [...new Set(titles.flatMap((title) => chapters.find((ch) => ch.title === title)?.refs || []))]
+            : (s.refs || []).filter((v) => validRefs.has(v))
+          return { ...s, ...(match ? { carryFrom: prior.id } : {}), refs: [...refs] }
+        }),
     }
     const options = {
       date,
@@ -771,15 +888,16 @@
       available: job.limits.available,
       blocked: job.limits.blocked,
       maxMinutes: job.limits.maxDaily ?? job.profile.maxMinutes,
+      minSession: job.limits.minSession,
+      preferLocalWindows: job.program === true,
       maxSession: job.limits.maxSession,
+      maxSessions: job.limits.maxSessions,
       minBreak: job.limits.minBreak,
-      days: pinnedDays(state.days, date, job.clockSlot),
+      days: pinnedDays(state.days, date, job.clockSlot, job.started),
     }
     if (courses.length) options.courses = courses.map((c) => c.name)
     const clean = cadence().reconcile(raw, options)
-    const locked = structuredClone(
-      previous?.slots.filter((s) => frozen(s, after, previous) || job.clockSlot === s.id) || [],
-    )
+    const locked = structuredClone(reserved)
     const slots = [...locked, ...clean.slots.map((s) => ({ ...s, id: uuid(), catalog }))].sort((a, b) =>
       a.start.localeCompare(b.start),
     )
@@ -826,8 +944,16 @@
       a.date.localeCompare(b.date),
     )
     // Keep the original evidence per version, even after tomorrow's file order changes.
-    state.catalogs.push({ id: catalog, date: day.date, courses, sources, profile })
-    if (courses.length || !state.courses.length) Object.assign(state, { courses, sources, current: catalog })
+    let record = state.catalogs.find((c) => c.id === catalog)
+    if (!record) {
+      record = { id: catalog, date: day.date, courses, sources, profile }
+      if (update.periodEnd) record.end = update.periodEnd
+      if (update.coverage) record.coverage = update.coverage
+      if (update.edition) record.edition = update.edition
+      state.catalogs.push(record)
+    }
+    if (courses.length || !state.courses.length)
+      Object.assign(state, { courses: record.courses, sources: record.sources, current: catalog })
     if (
       scrub(state.adjustments[day.date]) === day.adjust &&
       (!day.adjustedOn ||
@@ -850,8 +976,10 @@
     hasInput,
     recorded,
     frozen,
+    startedSlots,
     setAdjustment,
     feasibility,
+    continuous,
     feedbackBasis,
     subsequentFeedback,
     rhythm,

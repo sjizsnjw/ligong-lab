@@ -26,6 +26,7 @@ const WeekPreview = (() => {
       pace.maxSession != null ? '每段最多 ' + pace.maxSession + ' 分钟' : '',
       pace.minBreak ? '段间休息至少 ' + pace.minBreak + ' 分钟' : '',
       pace.maxDaily != null ? '单日上限 ' + pace.maxDaily + ' 分钟' : '',
+      pace.minSession != null ? '每次至少 ' + pace.minSession + ' 分钟' : '',
     ].filter(Boolean)
     const notes = [...rules.warnings, ...pace.warnings]
     const name = date === today ? '今天' : '周' + weekday[new Date(date + 'T12:00:00Z').getUTCDay()]

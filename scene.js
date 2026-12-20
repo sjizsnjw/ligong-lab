@@ -663,12 +663,24 @@
         fail('样式应为 ' + choices.join('、') + ' 之一。')
       return v.style || 'line'
     }
-    const curves = array('curves', 12, (v) => ({
-      label: label(v),
-      style: style(v, ['line', 'area', 'bars', 'stem']),
-      expr: v.expr,
-      ...formula(v.expr),
-    }))
+    const gridNames = new Set(params.map((v) => v.key))
+    const curves = array('curves', 12, (v) => {
+      const discrete = v.style === 'stem' || v.style === 'bars'
+      if (v.spacing != null && !discrete) fail('只有离散图形支持采样间隔。')
+      const grid = v.spacing != null ? imported(v.spacing, gridNames) : null
+      if (grid) {
+        const value = grid.run(Object.fromEntries(params.map((p) => [p.key, p.value])))
+        if (!bounded(value) || value <= 0) fail('采样间隔须为有限正数。')
+      }
+      return {
+        label: label(v),
+        style: style(v, ['line', 'area', 'bars', 'stem']),
+        expr: v.expr,
+        ...formula(v.expr),
+        integers: discrete,
+        ...(grid ? { grid, spacing: v.spacing } : {}),
+      }
+    })
     const pathNames = new Set([...params.map((p) => p.key), 't'])
     const fieldNames = new Set([...names, 'y'])
     const paths = array('paths', 6, (v) => {
@@ -808,6 +820,89 @@
     return true
   }
 
+  // Preserve the actual subscript in a point's short on-plot caption.
+  // Keep longer descriptions in the key next to their live coordinates.
+  function pointSymbol(label) {
+    const t = String(label || '').trim()
+    return (
+      t.match(/^([A-Z](?:_?[0-9₀-₉]{1,2})?)(?=$|[\s(（:：]|[\u4e00-\u9fff])/)?.[1] ||
+      t.match(/(?:点|圆心|中心|原点|顶点)\s*([A-Z](?:_?[0-9₀-₉]{1,2})?)(?=$|[\s(（:：])/)?.[1] ||
+      ''
+    )
+  }
+
+  // Fit the initial view once, using the compiled shape expressions. Later
+  // zooms and pans stay under the student's control. A bounded sweep gives
+  // stable scale while dragging, without treating a probe as a parameter.
+  function geometryBounds(raw) {
+    if (
+      !raw.equal ||
+      !raw.shapes?.length ||
+      raw.curves?.length ||
+      raw.series?.length ||
+      raw.paths?.length ||
+      raw.fields?.length ||
+      raw.surface ||
+      raw.ode ||
+      raw.shapes.some((s) =>
+        ['x', 'y', 'x2', 'y2', 'r'].some((k) => /\b(?:x|sum|diff|integral)\b/.test(s[k])),
+      )
+    )
+      return null
+    const spec = prepare(raw)
+    const params = spec.params
+    const base = Object.fromEntries(params.map((p) => [p.key, p.value]))
+    const samples = [base]
+    if (params.length && params.length <= 3) {
+      // Include mixed corners, not just the all-low and all-high cases.
+      const steps = [0, 64, 8, 4][params.length]
+      let grid = [{}]
+      for (const p of params) {
+        const count = Math.min(steps, Math.ceil((p.max - p.min) / p.step))
+        const axis = new Set([p.min, p.max])
+        for (let i = 1; i < count; i++) {
+          const n = Math.round(((p.max - p.min) / p.step) * (i / count))
+          axis.add(clamp(p.min + n * p.step, p.min, p.max))
+        }
+        grid = grid.flatMap((v) => Array.from(axis, (x) => ({ ...v, [p.key]: x })))
+      }
+      samples.push(...grid)
+    }
+    for (const p of params) samples.push({ ...base, [p.key]: p.min }, { ...base, [p.key]: p.max })
+    let left = Infinity,
+      right = -Infinity,
+      bottom = Infinity,
+      top = -Infinity
+    for (const state of samples) {
+      for (const s of spec.shapes) {
+        const v = Object.fromEntries(s.fields.map(([key, run]) => [key, run(state)]))
+        if (!Object.values(v).every(bounded) || v.r < 0) continue
+        const { x, y, r = 0, x2 = x, y2 = y } = v
+        left = Math.min(left, x - r, x2)
+        right = Math.max(right, x + r, x2)
+        bottom = Math.min(bottom, y - r, y2)
+        top = Math.max(top, y + r, y2)
+      }
+    }
+    const pad = Math.max(right - left, top - bottom) * 0.05
+    if (!bounded(pad) || pad <= 0) return null
+    const bounds = {
+      xMin: Math.min(spec.xMin, left - pad),
+      xMax: Math.max(spec.xMax, right + pad),
+      yMin: Math.min(spec.yMin ?? bottom - pad, bottom - pad),
+      yMax: Math.max(spec.yMax ?? top + pad, top + pad),
+    }
+    // A pole near a sampled parameter must not shrink the intended drawing
+    // to a point. Keep the author's window for such ill-conditioned scenes.
+    if (
+      !Object.values(bounds).every(bounded) ||
+      bounds.xMax - bounds.xMin > (spec.xMax - spec.xMin) * 1000 ||
+      bounds.yMax - bounds.yMin > (spec.yMax - spec.yMin) * 1000
+    )
+      return null
+    return Object.entries(bounds).some(([k, v]) => spec[k] !== v) ? bounds : null
+  }
+
   const digits = (n) =>
     !finite(n)
       ? '未定义'
@@ -823,15 +918,18 @@
   const px = (n) => +clamp(n, -1e6, 1e6).toFixed(3)
   const sequence = (n, fn) => Array.from({ length: n }, (_, i) => fn(i))
   // The checker, renderer and CSV use exactly the same numerical grid.
-  // A long discrete sequence may be thinned, never resampled at fractions.
+  // Indices are integers even when the horizontal axis is physical time.
+  // Thin long sequences on the original grid, never between its samples.
   function curveSamples(curves, values, start, end) {
     const state = { ...values, x: 0 },
       sampled = new Map()
     const heavy = Math.max(1, curves.filter((c) => c.cost).length)
     return curves.map((c) => {
-      const key = c.expr + '|' + c.style
+      const key = c.expr + '|' + c.style + '|' + (c.spacing || '')
       if (sampled.has(key)) return { ...sampled.get(key), label: c.label }
       const integers = c.style === 'stem' || c.style === 'bars'
+      const step = c.grid ? c.grid.run(values) : 1
+      const invalidStep = !bounded(step) || step <= 0
       const complexity = Math.max(
         1,
         ...[start, (start + end) / 2, end].map((x) => c.estimate({ ...values, x })),
@@ -846,14 +944,22 @@
         sparse = false,
         unresolved = false
       if (integers) {
-        const lo = Math.ceil(start),
-          hi = Math.floor(end)
+        const index = (x) => {
+          const pos = x / step,
+            nearest = Math.round(pos)
+          return Math.abs(pos - nearest) <= Math.min(1e-6, Number.EPSILON * 4 * Math.max(1, Math.abs(pos)))
+            ? nearest
+            : pos
+        }
+        const lo = invalidStep ? NaN : Math.ceil(index(start)),
+          hi = invalidStep ? NaN : Math.floor(index(end))
         const count = Number.isSafeInteger(lo) && Number.isSafeInteger(hi) && hi >= lo ? hi - lo + 1 : 0
         const n = Math.min(count, 1025, cap)
         sparse = n < count
-        points = sequence(n, (i) =>
-          sample(n === count ? lo + i : i === n - 1 ? hi : lo + Math.round((hi - lo) * (i / (n - 1)))),
-        )
+        points = sequence(n, (i) => {
+          const k = n === count ? lo + i : i === n - 1 ? hi : lo + Math.round((hi - lo) * (i / (n - 1)))
+          return sample(clamp(k * step, start, end))
+        })
       } else {
         const n = c.cost ? Math.min(129, cap - (cap % 2 === 0 ? 1 : 0)) : 513
         const limit = Math.min(
@@ -899,7 +1005,7 @@
           )
         }
       }
-      const row = { ...c, points, integers, sparse, unresolved }
+      const row = { ...c, points, integers, sparse, unresolved, step, invalidStep }
       sampled.set(key, row)
       return row
     })
@@ -1863,9 +1969,58 @@
     return { paint, bind, handle, csv, set, read: () => ({ ...camera }) }
   }
 
+  // A slider can serve as the common probe only when its range is the
+  // horizontal domain and the readout is the same function after variable
+  // substitution. Matching one or two sampled values would not prove this.
+  function readoutAxes(spec) {
+    const curves = spec.curves
+    if (
+      spec.ode ||
+      spec.surface ||
+      spec.paths.length ||
+      spec.fields.length ||
+      spec.series.length ||
+      spec.shapes.length ||
+      !curves.length ||
+      curves.some((c) => c.style !== 'line')
+    )
+      return { units: [] }
+    const compact = (s) => s.replace(/\s+/g, '')
+    const match = (key, metric) =>
+      compact(metric.expr.replace(/\b[A-Za-z]\w*\b/g, (v) => (v === key ? 'x' : v)))
+    const seen = (s, key) => s.match(/\b[A-Za-z]\w*\b/g)?.includes(key)
+    const candidates = spec.params.filter(
+      (p) =>
+        p.min === spec.xMin &&
+        p.max === spec.xMax &&
+        !curves.some((c) => seen(c.expr, p.key)) &&
+        spec.metrics.some(
+          (m) =>
+            seen(m.expr, p.key) &&
+            /探针|读数位置|取值点|观测点|probe/i.test(p.label + ' ' + m.label) &&
+            curves.some((c) => seen(c.expr, 'x') && compact(c.expr) === match(p.key, m)),
+        ),
+    )
+    const probe = candidates.length === 1 ? candidates[0] : null
+    const units = curves.map((c) => {
+      const related = spec.metrics.filter(
+        (m) =>
+          m.unit &&
+          seen(c.expr, 'x') &&
+          (compact(c.expr) === compact(m.expr) || (probe && compact(c.expr) === match(probe.key, m))),
+      )
+      return related.length && related.every((m) => m.unit === related[0].unit) ? related[0].unit : ''
+    })
+    return {
+      probe,
+      units,
+      separate: !spec.equal && units.length <= 4 && units.every(Boolean) && new Set(units).size > 1,
+    }
+  }
   let instance = 0
   function mount(container, raw, initialValues = {}, onChange) {
     const spec = prepare(raw)
+    const { probe: linked, units, separate } = readoutAxes(spec)
     const id = 'mathscene-' + ++instance
     const values = Object.fromEntries(spec.params.map((p) => [p.key, p.value]))
     const primary = spec.paths[0],
@@ -1886,7 +2041,7 @@
     const active = spec.params.filter((p) => !spec.unused.includes(p.key))
     const playable = primary ? [time, ...active] : timeline ? [timeline, ...active] : active
     const initialProbe = () => ({
-      x: (spec.xMin + spec.xMax) / 2,
+      x: linked ? values[linked.key] : (spec.xMin + spec.xMax) / 2,
       y: plane ? (spec.yMin + spec.yMax) / 2 : null,
       ...(primary ? { t: primary.min } : {}),
     })
@@ -1898,7 +2053,8 @@
         b = path.y.run(state)
       return bounded(a) && bounded(b) ? [a, b] : [null, null]
     }
-    let fieldRows = [],
+    let drawnShapes = [],
+      fieldRows = [],
       fieldMemo = '',
       fieldTruncated = false
     let solution = null,
@@ -1990,6 +2146,7 @@
     const initial = unwrap(initialValues)
     check(initial)
     if (finite(initialValues?.probe?.x)) probe.x = clamp(initialValues.probe.x, start, end)
+    if (linked && !finite(initial?.[linked.key])) values[linked.key] = probe.x
     if (finite(initialValues?.probe?.y))
       probe.y = plane ? clamp(initialValues.probe.y, spec.yMin, spec.yMax) : initialValues.probe.y
     if (primary && finite(initialValues?.probe?.t))
@@ -2078,7 +2235,7 @@
       )
     }
     const recalc = () => {
-      const key = JSON.stringify([values, start, end])
+      const key = JSON.stringify([linked ? { ...values, [linked.key]: null } : values, start, end])
       if (memo === key) return
       memo = key
       solve()
@@ -2122,6 +2279,14 @@
     }
     function draw(emit = true) {
       if (destroyed) return
+      if (linked) {
+        probe.x = values[linked.key]
+        if (probe.x < start || probe.x > end) {
+          const span = end - start
+          start = clamp(probe.x - span / 2, spec.xMin, spec.xMax - span)
+          end = start + span
+        }
+      }
       synchronize()
       if (surfaceUI) {
         const display = surfaceUI.paint()
@@ -2141,9 +2306,9 @@
       }
       if (!primary && !plane && rows[0]?.integers && rows[0].points.length) {
         const row = rows[0]
-        probe.x = row.sparse
-          ? row.points.reduce((a, b) => (Math.abs(b[0] - probe.x) <= Math.abs(a[0] - probe.x) ? b : a))[0]
-          : clamp(Math.round(probe.x), row.points[0][0], row.points.at(-1)[0])
+        probe.x = row.points.reduce((a, b) =>
+          Math.abs(b[0] - probe.x) <= Math.abs(a[0] - probe.x) ? b : a,
+        )[0]
       }
       work = budget(1_100_000)
       const dark = document.documentElement.dataset.theme === 'dark'
@@ -2153,7 +2318,9 @@
         panel = dark ? '#17282f' : '#f7fafb',
         grid = dark ? '#34484f' : '#d5e2e5'
       const W = clamp(Math.round(plot.clientWidth || 740), 300, 1500),
-        H = clamp(Math.round(W * 0.48), 290, 500)
+        H = separate
+          ? Math.round(clamp(W * 0.28, 182, 255)) * rows.length + 46
+          : clamp(Math.round(W * 0.48), 290, 500)
       let L = W < 430 ? 55 : 70,
         R = W - 23,
         T = 35,
@@ -2185,6 +2352,7 @@
           return { ...s, ...v }
         })
         .filter(Boolean)
+      drawnShapes = shapes
       const ys = []
       let undefinedCount = 0,
         clipped = 0
@@ -2247,7 +2415,6 @@
       }
       const X = (x) => px(L + ((x - start) / span) * (R - L)),
         Y = (y) => px(B - ((y - yMin) / (yMax - yMin)) * (B - T))
-      const P = (x, y) => X(x) + ',' + Y(y)
       mapping = { W, H, L, R, T, B, start, end, yMin, yMax }
       const line = (x1, y1, x2, y2, c = ink, w = 1, extra = '') =>
         `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${c}" stroke-width="${w}" ${extra}/>`
@@ -2261,8 +2428,51 @@
       for (const v of ticks(yMin, yMax, Math.max(2, Math.floor((B - T) / 48))))
         axes += line(L, Y(v), R, Y(v), v === 0 ? ink : grid) + label(L - 7, Y(v) + 4, tick(v), 'end')
       const region = { x: L - side, y: T, width: R - L + 2 * side, height: B - T }
+      // Use separate vertical axes when exact formula matches expose
+      // different units. All panels share one horizontal coordinate.
+      const panels = []
+      if (separate) {
+        const h = (B - T + 36) / rows.length
+        axes = label(W - 10, H - 9, short(spec.xLabel), 'end')
+        clipped = 0
+        for (const [i, row] of rows.entries()) {
+          const top = T + i * h,
+            bottom = top + h - 36
+          let lo = Infinity,
+            hi = -Infinity
+          for (const [x, y] of row.points)
+            if (x >= start && x <= end && finite(y)) {
+              lo = Math.min(lo, y)
+              hi = Math.max(hi, y)
+            }
+          if (!finite(lo)) {
+            lo = -1
+            hi = 1
+          }
+          const margin = (hi - lo) * 0.08 || Math.max(0.01, Math.abs(lo) * 0.1)
+          lo -= margin
+          hi += margin
+          const map = (y) => px(bottom - ((y - lo) / (hi - lo)) * (bottom - top))
+          panels.push({ map, lo, hi })
+          axes +=
+            `<g data-sc-scale="${i}">` +
+            label(10, top - 13, short(row.label + ' (' + units[i] + ')'), 'start', color(i))
+          for (const v of ticks(start, end, Math.max(2, Math.floor((R - L) / 74)))) {
+            axes += line(X(v), top, X(v), bottom, v === 0 ? ink : grid)
+            if (i === rows.length - 1) axes += label(X(v), B + 18, tick(v))
+          }
+          for (const v of ticks(lo, hi, Math.max(2, Math.floor((bottom - top) / 40))))
+            axes +=
+              line(L, map(v), R, map(v), v === 0 ? ink : grid) + label(L - 7, map(v) + 4, tick(v), 'end')
+          axes += '</g>'
+        }
+      }
       let broken = 0
       const plotRow = (row, i) => {
+        const axis = panels[i]
+        const toY = axis?.map || Y
+        const height = axis ? axis.hi - axis.lo : yMax - yMin
+        const P = (x, y) => X(x) + ',' + toY(y)
         const c = color(i),
           pts = row.points,
           style = row.style
@@ -2274,7 +2484,7 @@
             return `<path d="${d}" fill="none" stroke="${c}" stroke-linecap="round" stroke-width="5" opacity=".8"/>`
           }
           return pts
-            .map(([x, y]) => (finite(y) && x >= start && x <= end ? dot(X(x), Y(y), c, 3.2) : ''))
+            .map(([x, y]) => (finite(y) && x >= start && x <= end ? dot(X(x), toY(y), c, 3.2) : ''))
             .join('')
         }
         if (style === 'stem' || style === 'bars') {
@@ -2314,7 +2524,7 @@
               broken++
             }
           }
-          if (!split && row.run && last && Math.abs(y - last[1]) > (yMax - yMin) * 0.48) {
+          if (!split && row.run && last && Math.abs(y - last[1]) > height * 0.48) {
             const mid = row.run({ ...values, x: (last[0] + x) / 2 })
             if (!finite(mid) || Math.abs(mid - (last[1] + y) / 2) > 0.15 * Math.abs(y - last[1])) {
               split = true
@@ -2331,7 +2541,7 @@
         if (current.length) segments.push(current)
         return segments
           .map((s) => {
-            if (s.length === 1) return dot(X(s[0][0]), Y(s[0][1]), c)
+            if (s.length === 1) return dot(X(s[0][0]), toY(s[0][1]), c)
             const path = 'M' + s.map(([x, y]) => P(x, y)).join(' L')
             const area =
               style === 'area'
@@ -2344,6 +2554,11 @@
           })
           .join('')
       }
+      // Give named outlines their own key. Putting a circle's long caption
+      // at its centre otherwise covers points and coincident line endpoints.
+      const shapeLegend = []
+      const captions = []
+      const annotateSeparately = spec.equal && shapes.filter((s) => s.label).length > 1
       const plotShape = (s, i) => {
         const c = color(rows.length + spec.fields.length + i),
           a = X(s.x),
@@ -2365,14 +2580,43 @@
           inked = `<ellipse cx="${a}" cy="${b}" rx="${px((s.r / span) * (R - L))}" ry="${px((s.r / (yMax - yMin)) * (B - T))}" stroke="${c}" stroke-width="2" fill="${c}" fill-opacity=".08"/>`
         if (s.kind === 'rect')
           inked = `<rect x="${Math.min(a, u)}" y="${Math.min(b, v)}" width="${Math.abs(a - u)}" height="${Math.abs(b - v)}" stroke="${c}" stroke-width="2" fill="${c}" fill-opacity=".12"/>`
-        if (s.label && u >= L && u <= R && v >= T && v <= B)
-          inked += label(
-            u > R - 60 ? u - 7 : u + 7,
-            v < T + 18 ? v + 16 : v - 7,
-            s.label,
-            u > R - 60 ? 'end' : 'start',
-            c,
-          )
+        if (s.label) {
+          const namedPoint = s.kind === 'point' && spec.equal
+          const caption = namedPoint ? pointSymbol(s.label) || s.label : s.label
+          const width = Array.from(caption).reduce((n, ch) => n + (/[\x00-\x7f]/.test(ch) ? 8 : 13), 2)
+          const inView = u >= L && u <= R && v >= T && v <= B
+          const inline = inView && (!annotateSeparately || s.kind === 'point' || s.kind === 'label')
+          let drawn = false
+          if (inline) {
+            for (const [X0, Y0] of [
+              [u + 7, v - 9],
+              [u - width - 7, v - 9],
+              [u + 7, v + 19],
+              [u - width - 7, v + 19],
+              [u - width / 2, v - 9],
+              [u - width / 2, v + 19],
+            ]) {
+              const x0 = clamp(X0, L + 1, R - width - 1),
+                x1 = x0 + width,
+                y0 = Y0 - 12,
+                y1 = Y0 + 4
+              if (
+                x0 < L ||
+                x1 > R ||
+                y0 < T ||
+                y1 > B ||
+                captions.some((d) => x0 < d.x1 + 3 && x1 > d.x0 - 3 && y0 < d.y1 + 2 && y1 > d.y0 - 2)
+              )
+                continue
+              captions.push({ x0, x1, y0, y1, svg: label(x0, Y0, caption, 'start', c) })
+              drawn = true
+              break
+            }
+          }
+          if (namedPoint)
+            shapeLegend.push({ label: s.label + ' (' + digits(s.x) + ', ' + digits(s.y) + ')', c })
+          else if (!drawn && (inView || s.kind !== 'label')) shapeLegend.push({ label: s.label, c })
+        }
         return inked
       }
       // Sample a regular lattice in data coordinates. Arrow lengths are normalized
@@ -2465,7 +2709,12 @@
               Math.abs(p[0] - probe.x) < Math.abs(best[0] - probe.x) ? p : best,
             )
           else x = null
-          if (finite(y)) cursor += dot(X(x), Y(y), color(i), 4.3)
+          if (finite(y)) {
+            const axis = panels[i]
+            if (!axis || (y >= axis.lo && y <= axis.hi))
+              cursor += dot(X(x), (axis?.map || Y)(y), color(i), 4.3)
+            else clipped++
+          }
         }
         return { x, y: numberOrNull(y), label: row.label, path: row.path }
       })
@@ -2495,17 +2744,26 @@
           .map((r, i) => [r, i])
           .sort(([a], [b]) => layers[a.style] - layers[b.style])
           .map(([r, i]) => plotRow(r, i))
-          .join('') + shapes.map(plotShape).join('')
+          .join('') +
+        shapes
+          .map((s, i) => [s, i])
+          .sort(([a], [b]) => Number(a.kind === 'point') - Number(b.kind === 'point'))
+          .map(([s, i]) => plotShape(s, i))
+          .join('')
       plot.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${html(spec.title)}" font-family="Microsoft YaHei, sans-serif" font-size="12">
         <title>${html(spec.title)}</title><rect width="100%" height="100%" rx="10" fill="${panel}"/>
         <defs><clipPath id="${id}-clip"><rect x="${region.x - 2}" y="${region.y - 2}" width="${region.width + 4}" height="${region.height + 4}"/></clipPath></defs>
-        ${axes}<g clip-path="url(#${id}-clip)">${unsolved}${fieldSVG}${tracks}${cursor}</g></svg>`
+        ${axes}<g clip-path="url(#${id}-clip)">${unsolved}${fieldSVG}${tracks}${cursor}${captions.map((d) => d.svg).join('')}</g></svg>`
       plot.setAttribute('aria-valuemin', primary ? primary.min : start)
       plot.setAttribute('aria-valuemax', primary ? primary.max : end)
       plot.setAttribute('aria-valuenow', primary ? probe.t : probe.x)
       plot.setAttribute('aria-valuetext', 'x = ' + digits(probe.x) + '，y = ' + digits(probe.y))
       find('.sc-legend').innerHTML = [...rows, ...spec.fields]
-        .map((r, i) => `<span style="color:${color(i)}">● ${html(r.label)}</span>`)
+        .map(
+          (r, i) =>
+            `<span style="color:${color(i)}">● ${html(r.label)}${units[i] ? ' · ' + html(units[i]) : ''}</span>`,
+        )
+        .concat(shapeLegend.map((s) => `<span style="color:${s.c}">● ${html(s.label)}</span>`))
         .join('')
       find('.sc-tip').textContent =
         '探针 x = ' +
@@ -2521,7 +2779,7 @@
         probeRows
           .map(
             (r, i) =>
-              `<span style="color:${color(i)}">${html(r.label)}${r.path ? ' (' + digits(r.x) + ', ' + digits(r.y) + ')' : (r.x !== probe.x ? ' @ ' + digits(r.x) : '') + ' = ' + digits(r.y)}</span>`,
+              `<span style="color:${color(i)}">${html(r.label)}${r.path ? ' (' + digits(r.x) + ', ' + digits(r.y) + ')' : (r.x !== probe.x ? ' @ ' + digits(r.x) : '') + ' = ' + digits(r.y)}${units[i] ? ' ' + html(units[i]) : ''}</span>`,
           )
           .join('') +
         arrows
@@ -2533,12 +2791,18 @@
       const over = work.exhausted || truncated || fieldTruncated
       work = null
       find('.sc-status').textContent = [
+        separate ? '各图横轴相同，纵轴单位与刻度不同，请分别读数' : '',
+        linked ? '滑杆与探针已联动' : '',
         over ? '已达到单帧运算上限，部分值未计算，请缩小求和或积分范围' : '',
         rows.some((r) => r.unresolved)
           ? '局部波动超出采样分辨率，相关曲线仅显示独立样本。请放大局部或缩小横轴范围'
           : '',
-        rows.some((r) => r.sparse) ? '整数样本较多，当前仅显示部分整数点。放大局部可查看更多' : '',
-        rows.some((r) => r.integers && !r.points.length) ? '横轴范围内没有可安全表示的整数采样点' : '',
+        rows.some((r) => r.sparse) ? '离散样本较多，当前仅显示部分采样点。放大局部可查看更多' : '',
+        rows.some((r) => r.invalidStep)
+          ? '采样间隔无效，请调节参数使间隔为有限正数'
+          : rows.some((r) => r.integers && !r.points.length)
+            ? '横轴范围内没有可安全表示的采样点'
+            : '',
         undefinedCount ? undefinedCount + ' 个采样值未定义或超范围，已断开' : '',
         fieldMissing ? fieldMissing + ' 个向量未定义，已留空' : '',
         plane ? '等长箭头表示方向，圆点表示零向量' : '',
@@ -2564,12 +2828,22 @@
         ', ' +
         digits(end) +
         ']，' +
-        html(spec.yLabel) +
-        ' ∈ [' +
-        digits(yMin) +
-        ', ' +
-        digits(yMax) +
-        ']。</p>' +
+        (separate
+          ? panels
+              .map(
+                (p, i) =>
+                  html(rows[i].label) +
+                  ' (' +
+                  html(units[i]) +
+                  ') ∈ [' +
+                  digits(p.lo) +
+                  ', ' +
+                  digits(p.hi) +
+                  ']',
+              )
+              .join('，')
+          : html(spec.yLabel) + ' ∈ [' + digits(yMin) + ', ' + digits(yMax) + ']') +
+        '。</p>' +
         spec.params
           .map(
             (p) =>
@@ -2600,7 +2874,9 @@
               r.points.length +
               (r.run
                 ? r.integers
-                  ? ' 个整数采样点'
+                  ? r.grid
+                    ? ' 个离散采样点 · 间隔 ' + html(r.spacing) + ' = ' + digits(r.step)
+                    : ' 个整数采样点'
                   : r.unresolved
                     ? ' 个独立采样点'
                     : ' 个等距采样点'
@@ -2782,13 +3058,14 @@
       }
       const fraction = clamp((mx - m.L) / (m.R - m.L || 1), 0, 1)
       probe.x = start + fraction * (end - start)
+      if (linked) values[linked.key] = clamp(snapTo(linked, probe.x), start, end)
       if (plane || !rows.length)
         probe.y = m.yMax - clamp((my - m.T) / (m.B - m.T || 1), 0, 1) * (m.yMax - m.yMin)
       draw()
     }
     plot.onpointerdown = (e) => {
       if (e.button !== 0 || !e.isPrimary) return
-      if (timeline) stop()
+      if (timeline || linked) stop()
       plot.focus({ preventScroll: true })
       plot.setPointerCapture(e.pointerId)
       activePointer = e.pointerId
@@ -2854,13 +3131,18 @@
         draw()
         return
       }
-      const step = !plane && rows[0]?.integers ? 1 : (end - start) / (e.shiftKey ? 20 : 200)
+      const step = linked
+        ? linked.step * (e.shiftKey ? 10 : 1)
+        : !plane && rows[0]?.integers && !rows[0].invalidStep
+          ? rows[0].step
+          : (end - start) / (e.shiftKey ? 20 : 200)
       probe.x =
         e.key === 'Home'
           ? start
           : e.key === 'End'
             ? end
             : clamp(probe.x + (e.key === 'ArrowLeft' ? -step : step), start, end)
+      if (linked) values[linked.key] = clamp(+probe.x.toPrecision(14), linked.min, linked.max)
       draw()
     }
     controls.forEach(({ p, range, num }) => {
@@ -2901,6 +3183,42 @@
     const csvCell = (v) => {
       const s = String(v ?? '')
       return '"' + (typeof v === 'string' && /^\s*[=+@-]/.test(s) ? "'" : '') + s.replace(/"/g, '""') + '"'
+    }
+    function exportedSVG() {
+      const svg = plot.firstElementChild.cloneNode(true)
+      const legend = find('.sc-legend')
+      if (!surfaceUI && legend.children.length) {
+        const { width, height } = svg.viewBox.baseVal
+        const ctx = document.createElement('canvas').getContext('2d')
+        if (ctx) ctx.font = '12px "Microsoft YaHei", sans-serif'
+        let top = height
+        for (const entry of legend.children) {
+          const write = (value) => {
+            const label = document.createElementNS('http://www.w3.org/2000/svg', 'text')
+            label.setAttribute('x', '12')
+            label.setAttribute('y', String((top += 19)))
+            label.setAttribute('fill', entry.style.color)
+            label.textContent = value
+            svg.append(label)
+          }
+          let line = '',
+            used = 0
+          for (const ch of entry.textContent) {
+            const advance = ctx ? ctx.measureText(ch).width : 13
+            if (used + advance > width - 28 && line) {
+              write(line)
+              line = ''
+              used = 0
+            }
+            line += ch
+            used += advance
+          }
+          if (line) write(line)
+        }
+        svg.setAttribute('height', String(top + 12))
+        svg.setAttribute('viewBox', `0 0 ${width} ${top + 12}`)
+      }
+      return new XMLSerializer().serializeToString(svg)
     }
     function exportPlot(kind) {
       const csv = surfaceUI
@@ -2956,10 +3274,22 @@
                 r.vectors.map(([x, y, u, v]) => ['矢量', r.field.label, x, y, '', '', u, v]),
               ),
             ]
+      if (kind === 'csv' && !surfaceUI && !solution && drawnShapes.length) {
+        csv[0].push('x2', 'y2', '半径')
+        for (let i = 1; i < csv.length; i++) csv[i].push('', '', '')
+        const kindName = {
+          circle: '圆心',
+          line: '线段',
+          rect: '矩形',
+          arrow: '箭头',
+          point: '点',
+          label: '标注',
+        }
+        for (const s of drawnShapes)
+          csv.push([kindName[s.kind], s.label, s.x, s.y, '', '', '', '', s.x2, s.y2, s.r])
+      }
       const data =
-        kind === 'csv'
-          ? '\ufeff' + csv.map((r) => r.map(csvCell).join(',')).join('\r\n')
-          : new XMLSerializer().serializeToString(plot.firstElementChild)
+        kind === 'csv' ? '\ufeff' + csv.map((r) => r.map(csvCell).join(',')).join('\r\n') : exportedSVG()
       const url = URL.createObjectURL(
         new Blob([data], { type: kind === 'csv' ? 'text/csv;charset=utf-8' : 'image/svg+xml;charset=utf-8' }),
       )
@@ -3029,6 +3359,7 @@
         yWindow = null
       }
       Object.assign(probe, next)
+      if (linked) values[linked.key] = probe.x
       draw()
       const moved = axes.some((k) => probe[k] !== next[k])
       if (moved) {
@@ -3086,9 +3417,15 @@
       exportPlot(act)
     }
     surfaceUI?.bind()
+    let resizeFrame = null
     const observer = new ResizeObserver(() => {
-      const next = clamp(Math.round(plot.clientWidth || 740), 300, 1500)
-      if (mapping?.W !== next) draw(false)
+      if (destroyed || resizeFrame !== null) return
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = null
+        if (destroyed) return
+        const next = clamp(Math.round(plot.clientWidth || 740), 300, 1500)
+        if (mapping?.W !== next) draw(false)
+      })
     })
     const theme = new MutationObserver(() => draw(false))
     draw(false)
@@ -3103,6 +3440,8 @@
         stop()
         check(unwrap(next))
         if (finite(next?.probe?.x)) probe.x = clamp(next.probe.x, start, end)
+        if (linked && finite(next?.probe?.x) && !finite(unwrap(next)?.[linked.key]))
+          values[linked.key] = clamp(next.probe.x, spec.xMin, spec.xMax)
         if (finite(next?.probe?.y)) probe.y = plane ? clamp(next.probe.y, spec.yMin, spec.yMax) : next.probe.y
         if (primary && finite(next?.probe?.t)) probe.t = clamp(next.probe.t, primary.min, primary.max)
         if (surfaceUI && next?.view) surfaceUI.set(next.view)
@@ -3111,6 +3450,7 @@
       destroy() {
         destroyed = true
         stop()
+        if (resizeFrame !== null) cancelAnimationFrame(resizeFrame)
         observer.disconnect()
         theme.disconnect()
         root.remove()
@@ -3118,5 +3458,14 @@
     }
   }
 
-  globalThis.Scene = Object.freeze({ evaluate, validate, inspect, mount, solveODE, roundDecimal })
+  globalThis.Scene = Object.freeze({
+    evaluate,
+    validate,
+    inspect,
+    mount,
+    solveODE,
+    roundDecimal,
+    geometryBounds,
+    pointSymbol,
+  })
 })()

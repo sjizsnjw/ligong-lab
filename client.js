@@ -20,7 +20,7 @@ const ModelClient = (() => {
       const check = generation
       let factory
       try {
-        factory = await import('./cloud/runtime.js')
+        factory = await import('./cloud/runtime.js?v=598d049df80c7538')
       } catch {
         throw Error('云端连接组件加载失败，请检查网络并刷新，或使用新版浏览器。')
       }

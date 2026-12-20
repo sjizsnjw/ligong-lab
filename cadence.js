@@ -375,6 +375,16 @@
       parts +
       ')(?:我们?|本人|我这边|这边|只有|只能|只|都|也|就|会|能|可以|想|要|得|打算|准备|安排|有空|在|从|:){0,6}$',
   )
+  // Use a meal to disambiguate a clock written directly beside it. A meal
+  // without clocks has no implicit start, duration or daily recurrence.
+  function mealPeriod(before, after) {
+    const meal =
+      /([早午晚])(?:饭|餐|(?<=午)[休睡])(?:时间|时段)?(?:是|为|:|从|在)?$/.exec(before) ||
+      /^(?:我|要|去|吃|留给|留作|安排|是|为|的){0,3}([早午晚])(?:饭|餐|(?<=午)[休睡])(?![前后]|[之以][前后])/.exec(
+        after,
+      )
+    return meal && { 早: '早上', 午: '中午', 晚: '晚上' }[meal[1]]
+  }
   function parseClock(
     raw,
     { inherit = '', spoken = '', anchor = null, next = false, qualified = false, spanStart = false } = {},
@@ -459,23 +469,93 @@
   const wd = (s) => WD.indexOf(s.replace(/天/, '日'))
   const weekdayToken =
     '(?:本|这|下下|下|上)?周(?:[一二三四五六日天](?:至|到|~|-)(?:周)?[一二三四五六日天]|[一二三四五六日天末])'
+  const calendarDay =
+    '(?:\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}|(?:\\d{4}年)?' + numberText + '月' + numberText + '[日号])'
+  const relativeDay = '(?:今天|明天|次日|大后天|后天|昨天|前天)'
+  const namedDay = '(?:本|这|下下|下|上)?周[一二三四五六日天末]'
+  const connector = '(?:(?:开始|起)?(?:一直)?(?:到|至|~|—|–|-|→))'
+  const abbreviatedRange = new RegExp(
+    '(' +
+      numberText +
+      '月' +
+      numberText +
+      ')(?=' +
+      connector +
+      '(?:' +
+      numberText +
+      '月)?' +
+      numberText +
+      '[日号])',
+    'g',
+  )
+  const calendarRange = calendarDay + connector + '(?:' + calendarDay + '|' + numberText + '[日号])'
+  const relativeRange = relativeDay + connector + relativeDay
+  const weekdayRange = namedDay + connector + namedDay
+  // Match an inclusive date range before either endpoint. Without this,
+  // “12月22日至12月24日全天休息” applies only to its last date.
   const dateText =
-    '(?:\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}|(?:\\d{4}年)?' +
-    numberText +
-    '月' +
-    numberText +
-    '[日号]|今天|明天|次日|大后天|后天|昨天|前天|每天|工作日|' +
-    weekdayToken +
+    '(?:' +
+    [
+      calendarRange,
+      relativeRange,
+      weekdayRange,
+      calendarDay,
+      relativeDay,
+      '每天',
+      '工作日',
+      weekdayToken,
+    ].join('|') +
     ')'
+  const datePair = new RegExp(
+    '^(' + calendarDay + ')' + connector + '(' + calendarDay + '|' + numberText + '[日号])$',
+  )
+  const relativePair = new RegExp('^(' + relativeDay + ')' + connector + '(' + relativeDay + ')$')
+  const weekdayPair = new RegExp('^(' + namedDay + ')' + connector + '(' + namedDay + ')$')
+  const offsets = { 今天: 0, 明天: 1, 次日: 1, 后天: 2, 大后天: 3, 昨天: -1, 前天: -2 }
+  const weekOffsets = { 上: -1, 本: 0, 这: 0, 下: 1, 下下: 2 }
+  function calendarBounds(left, right, target) {
+    const parts = (s) =>
+      s
+        .replace(/[日号]$/, '')
+        .split(/[年月/-]/)
+        .map(chinese)
+    const a = parts(left),
+      b = parts(right)
+    const first = a.at(-2),
+      last = b.at(-2) ?? first
+    const rolls = first > last ? 1 : 0
+    const [year, month] = dateAt(target).split('-').map(Number)
+    const y0 = a.length === 3 ? a[0] : b.length === 3 ? b[0] - rolls : year - (rolls && month <= last ? 1 : 0)
+    const y1 = b.length === 3 ? b[0] : y0 + rolls
+    const day = (y, m, n) => ordinal(y + '-' + String(m).padStart(2, '0') + '-' + String(n).padStart(2, '0'))
+    return [day(y0, first, a.at(-1)), day(y1, last, b.at(-1))]
+  }
   function matchesDate(token, d, base) {
     if (token === '每天') return true
     if (token === '工作日') return weekday(d) < 5
-    const offsets = { 今天: 0, 明天: 1, 次日: 1, 后天: 2, 大后天: 3, 昨天: -1, 前天: -2 }
     if (Object.hasOwn(offsets, token)) return d === base + offsets[token]
+    const pair = datePair.exec(token)
+    if (pair) {
+      const [a, b] = calendarBounds(pair[1], pair[2], d)
+      return a !== null && b !== null && d >= a && d <= b
+    }
+    const relative = relativePair.exec(token)
+    if (relative) return d >= base + offsets[relative[1]] && d <= base + offsets[relative[2]]
+    const week = weekdayPair.exec(token)
+    if (week) {
+      const first = week[1].endsWith('末') ? 5 : wd(week[1].at(-1))
+      const last = week[2].endsWith('末') ? 6 : wd(week[2].at(-1))
+      const distance = (last - first + 7) % 7
+      if (week[1].length === 2 && week[2].length === 2) return (weekday(d) - first + 7) % 7 <= distance
+      const monday = (value) => base - weekday(base) + 7 * weekOffsets[value.slice(0, -2)]
+      const start = week[1].length > 2 ? monday(week[1]) + first : monday(week[2]) + last - distance
+      const end = week[2].length > 2 ? monday(week[2]) + last : start + distance
+      return d >= start && d <= end
+    }
     if (token.includes('周')) {
       const [prefix, days] = token.split(/周(.+)/)
       if (prefix) {
-        const start = base - weekday(base) + 7 * { 上: -1, 本: 0, 这: 0, 下: 1, 下下: 2 }[prefix]
+        const start = base - weekday(base) + 7 * weekOffsets[prefix]
         if (d < start || d >= start + 7) return false
       }
       const w = weekday(d)
@@ -495,7 +575,7 @@
   const rangeText =
     '(?<span>(?<from>' +
     clockText +
-    ')(?:起|开始)?(?:-|~|至|到|—|–|一一|→)(?<next>次日|第二天|翌日|明天|隔天)?(?<until>' +
+    ')(?:起|开始)?(?:一直)?(?:-|~|至|到|—|–|一一|→)(?<next>次日|第二天|翌日|明天|隔天)?(?<until>' +
     clockText +
     '))'
   const edgeText = '(?<bound>(?<edge>' + clockText + ')(?<side>之前|以前|之后|以后|(?<!一)起|前|后))'
@@ -507,11 +587,45 @@
   const fullRest =
     /^(?:我|我们|请|每|和|及|就|先|都|打算|只|也|直接|安排|要|想|决定|准备|暂时|还是|这天|那天|:){0,6}(?:休息(?:日|一天)?|放假一天|不(?:要|能|用|想|许|需要|可以|打算)?(?:再|去|安排|排)?(?:任何)?学(?:习)?(?:任务|时间)?|(?:无法|暂停|停止|免于|没(?:有)?(?:时间|办法|法|精力)|请勿|别再|别)(?:再|安排|排)?学(?:习)?|没(?:有)?空|不安排任何学习|不(?:要)?(?:安排|排)任何学习任务)(?:了|吧|啦|哦|哈|呢)?$/
   const calendarTerms = new RegExp(dateText, 'g')
+  // A day named before "only" is a local exception (周日只在晚上学习).
+  // A clear restriction before the first day selects the weekdays themselves.
+  const onlyPrefix =
+    /(?:只(?:有|在|能|可以|安排|想|允许|限|可|排)|仅(?:有|限|在|能|可|允许|安排|排))(?:在|从|安排|学习|于|每|排课){0,3}$/
+  const onlyDays =
+    /^(?:我|本人|请|给我|帮我|学习时间|我的学习时间|:){0,4}(?:只(?:有|在|能|可以|安排|允许|限|可|排)|仅(?:有|限|在|能|可|允许|安排|排)?)(?:在|从|安排|学习|于|每|排课){0,3}$/
+  const dayLimit = (clause, tokens) => {
+    const first = tokens.find((t) => t.groups.date)
+    if (!first || first.groups.date === '每天' || !onlyDays.test(clause.slice(0, first.index))) return false
+    if (ambiguous.test(clause) || /(?:举例|假设|比如|偏好|喜欢|除外|例外|最好)/.test(clause)) return false
+    // "只在周一学习物理" is about one subject, not a ban on all the others.
+    const what = clause
+      .slice(first.index)
+      .replace(calendarTerms, '')
+      .replace(/^(?:和|及|与|或|的)+/, '')
+    return !/(?:学习|复习|安排|自习|学|排)(?!习|课(?:程)?$|时间|任务|计划|了|的|吧|学习)[一-鿿A-Za-z]{2,}/.test(
+      what,
+    )
+  }
+  const wholeRest = (text) => {
+    const core = text
+      .replace(calendarTerms, '')
+      .replace(/(?<!不)希望/g, '')
+      .replace(
+        /^(?:从|在|我|本人|每|请|都|也|就|绝对|一律|坚决|严格|完全|一概|任何时候|务必|均|和|与|及|这几天|这天|那天){0,8}/,
+        '',
+      )
+    return (
+      fullRest.test(core) ||
+      /^(?:严禁|禁止|请勿|勿|别|不(?:要|能|可|许|允许|希望|打算|想|用|得)?)(?:再|给我|帮我|安排|排|做|进行|任何|新的){0,6}(?:学习(?:任务|计划|课程|活动)?|排课|排|课|课程|任务|安排|自习|复习|上自习)(?:了|吧|啦)?$/.test(
+        core,
+      )
+    )
+  }
   const studyActions = '学习|上自习|自习|复习|预习|温习|做题|刷题|看书|读书|写作业|背单词'
   const noStudy = new RegExp(
     '(?:不(?:要|想|能|许|必|打算|愿意|愿|希望|(?:太|怎么|大)?(?:方便|适合)|可以|需要|得|用)?|别|禁止|请勿|勿|无法|没(?:有)?(?:办法|法|精力|打算))(?:让我|给我|帮我|再|从|在|去|被|继续|进行|任何|把|这个时段|这段时间){0,5}(?:' +
       studyActions +
-      '|学(?!校)|安排|排|用来学习)',
+      '|学(?!校)|安排|排|用来学习)|(?:严禁|不允许)(?:再|给我|帮我|任何|进行){0,4}(?:学习|排|安排)',
   )
   const otherPerson = new RegExp(
     '^(?:但(?:是)?|不过|而|可是|至于|是|属于)?(?:' +
@@ -529,11 +643,18 @@
     'g',
   )
   const studyTime = new RegExp(
-    '(?:空闲|有空|可用|可支配|自由支配|自由时间|空余时间|空档|空挡|只(?:能)?安排|只有|仅限|^(?:都)?可以$|可(?:以)?排|能(?:够)?安排|可以安排|可安排|' +
+    '(?:空闲|有空|可用|可支配|自由支配|自由时间|空余时间|空档|空挡|只(?:能)?安排|只有|仅限|^我?都?(?:可以|行)$|^我都?(?:是空的|空着)$|可(?:以)?排|能(?:够)?安排|可以安排|可安排|' +
       studyActions +
       '|能学(?:习)?|可以学(?:习)?|可学(?:习)?|只能学(?:习)?|学(?:习)?时间|有时间)',
   )
-  const softTime = (v, p) => ambiguous.test(p?.kind === 'blocked' ? v.replace(/希望/g, '') : v)
+  const preference = /偏爱|偏好|喜欢|习惯|更适合|更想/
+  const softTime = (v, p) =>
+    ambiguous.test(p?.kind === 'blocked' ? v.replace(/希望/g, '') : v) ||
+    (p?.kind !== 'blocked' &&
+      (preference.test(v) || (/通常|平时|一般/.test(v) && !/有空|空闲|可用|有时间|可以学|能学/.test(v))))
+  const freeHeading =
+    /^(?:我|本人|都|的){0,3}(?:有空|有时间|空闲|可用|可以安排|能学(?:习)?|可以(?:学习)?|可学习)(?:的?时间|的?时段)?$/
+  const remainingTime = /^(?:其余|其他|其它|剩下|余下|别的)的?(?:时间|时段)/
   function purpose(v) {
     const text = v
       .replace(cancelled, '')
@@ -550,6 +671,12 @@
         text,
       )
     if (blocked) return { kind: 'blocked', label: blocked[0] }
+    if (
+      /^(?:我|本人|请|帮我|给我){0,3}(?:只允许|仅允许|只排在|只安排在|仅安排在|仅限|只能)(?:在|安排|从)?$/.test(
+        text,
+      )
+    )
+      return { kind: 'available', label: '限定学习时间' }
     const free = studyTime.exec(text)
     if (free) return { kind: 'available', label: free[0] }
     if (
@@ -569,23 +696,27 @@
         .replace(/\r/g, '')
         .replace(/[ \t]+/g, '')
         .replace(/礼拜|星期/g, '周')
+        .replace(abbreviatedRange, '$1日')
         .replace(/这周/g, '本周')
         .replace(/今日|本日/g, '今天')
         .replace(/明日/g, '明天')
         .replace(/每日|(?<![今明昨后前])天天/g, '每天')
         .replace(/(^|[,、。;!\n])第二天/g, '$1次日')
         .replace(/点钟/g, '点')
+        .replace(/(有空|空闲|自由支配|可以学|学习|能学|可用|有时间)(?=除了?|除去|避开|扣除)/g, '$1,')
+        .replace(/(点半?|:[0-5]\d)(?:和|以及|与|还有)(?=[早午晚](?:饭|餐|休))/g, '$1,')
         .replace(periodChange, ',$&')
         .replace(/([今明昨])(早|晚|晨)(?:上)?/g, (_, d, t) => d + '天' + (t === '晚' ? '晚上' : '早上'))
         .replace(/(?<!最)(早|晚)(?=[0-9一二三四五六七八九十两])/g, '$1上')
         .replace(
-          /周([一二三四五六日天])((?:[、和及,](?:周)?[一二三四五六日天])+)/g,
-          (_, a, t) => '周' + a + t.replace(/[、和及,](?:周)?([一二三四五六日天])/g, '和周$1'),
+          /((?:本|下下|下|上)?周)([一二三四五六日天])((?:[、和及,](?:周)?[一二三四五六日天](?!次|点|时|刻|个|整|天|小时|分钟))+)/g,
+          (_, week, a, t) =>
+            week + a + t.replace(/[、和及,](?:周)?([一二三四五六日天])/g, '和' + week + '$1'),
         )
         // Keep a duration instruction next to a clock range from turning
         // “有空每学半小时休息十分钟” into a whole afternoon of blocked time.
         .replace(
-          /(:[0-5]\d|点半?|有空|空闲|可以学习|可以学|能学习|能学|学习)(?=每(?:学|次|段|轮)|(?:两|2)个任务之间|学习时段之间|学[^,。]{1,18}后休息)/g,
+          /(:[0-5]\d|点半?|有空|空闲|可以学习|可以学|能学习|能学|学习)(?=每(?:学|次|段|轮)|一次(?:至少|最少|最多)|(?:两|2)个任务之间|学习时段之间|学[^,。]{1,18}后休息)/g,
           '$1,',
         )
         .replace(/([今明昨后]天)[、,]([今明昨后]天)/g, '$1和$2')
@@ -595,10 +726,16 @@
     const target = ordinal(date, true),
       base = ordinal(baseDate, true)
     const found = { available: [], blocked: [] },
+      wholeDays = [],
+      specified = new Set(),
+      exclusive = [],
       warnings = new Set()
     if (typeof text !== 'string' || !text.trim()) return { available: [], blocked: [], warnings: [] }
     if (text.length > 30000) warnings.add('文字超过 30000 字，末尾部分未自动解析。')
-    let dates = [],
+    let hasDayLimit = false,
+      selectedDay = false,
+      exclusivePriority = 0,
+      dates = [],
       previousPart = '',
       heading = null,
       lastStudy = []
@@ -614,11 +751,20 @@
       lastStudy = []
       const candidates = []
       let prior = null,
+        dayList = false,
         narrow = false
       for (const clause of sentence.split(/[,、]+/)) {
         if (!clause) continue
+        if (/举例|例如|比如|示例|例子|假设/.test(clause)) {
+          warn('举例或假设中的时段未作为硬性限制。')
+          break
+        }
         const tokens = [...clause.matchAll(lex)]
         const intervals = tokens.filter((t) => !t.groups.date)
+        const selectsDays =
+          dayLimit(clause, tokens) ||
+          (dayList && tokens[0]?.index === 0 && tokens[0].groups.date && intervals.length > 0)
+        dayList = Boolean(selectsDays)
         if (!intervals.length) {
           const datesHere = tokens.filter((t) => t.groups.date).map((t) => t.groups.date)
           if (datesHere.length) {
@@ -645,6 +791,28 @@
           // entire day. Only adopt whole-day exclusions with no narrower scope.
           narrow = narrow || subday.test(clause)
           const p = purpose(clause)
+          if (
+            selectsDays &&
+            (p?.kind === 'available' || /排课$/.test(clause)) &&
+            /(?:有空|有时间|可用|空闲|学习|自习|排课|安排课程|复习|可以学|能学|允许学)$/.test(clause)
+          ) {
+            hasDayLimit = true
+            selectedDay ||= applies(target)
+          }
+          // “周日除了…，其余时间都可以” defines a whole day only
+          // when the exclusion itself directly follows that date. Never
+          // widen “周日上午除了…” to an entire Sunday.
+          if (
+            candidates[0]?.dayException &&
+            !datesHere.length &&
+            !found.available.length &&
+            remainingTime.test(clause) &&
+            freeHeading.test(clause.replace(remainingTime, '')) &&
+            candidates.every((c) => c.scope === dates && c.purpose?.kind === 'blocked')
+          ) {
+            if (applies(target)) found.available.push([0, 1440, '其余时间可用'])
+            continue
+          }
           // “有空，但这段时间不想学习” is a correction to this particular
           // window. Do not attach “其他时间不要排” or a different subject.
           const tail = clause.replace(
@@ -657,17 +825,27 @@
             (fullRest.test(tail) || /^(?:别排|不排|不要排|不方便|没时间|留空)$/.test(tail))
           if (p && prior && (!prior.purpose || correction) && !softTime(clause, p) && !datesHere.length)
             prior.purpose = p
-          else if (
-            !narrow &&
-            !softTime(clause, p) &&
-            fullRest.test(clause.replace(calendarTerms, '').replace(/(?<!不)希望/g, ''))
-          ) {
+          else if (!narrow && !softTime(clause, p) && wholeRest(clause)) {
             if (applies(target)) found.blocked.push([0, 1440, p?.kind === 'blocked' ? p.label : '休息'])
-          } else if (p && !ambiguous.test(clause) && /[:为是]$/.test(clause)) heading = p
+          } else if (
+            p &&
+            !softTime(clause, p) &&
+            (/[:为是]$/.test(clause) ||
+              (!narrow &&
+                p.kind === 'available' &&
+                freeHeading.test(clause.replace(calendarTerms, '').replace(/^[每和及与或]+/, ''))))
+          )
+            heading = p
+          else if (p?.kind === 'blocked' && /吃饭|[早午晚](?:饭|餐)|午休/.test(clause))
+            warn('用餐或午休没有写明起止时间，未自动划定时段。')
           else if (
             p &&
-            /上午|晚上|午后|下午|早上|中午|白天|日间|点|时|忙|有课/.test(clause) &&
-            !(prior?.purpose?.kind === 'available' && /^(?:其余|其他|别的)(?:时间|时段)/.test(clause))
+            (periodWord.test(clause) || /早晚|点|时|忙|有课/.test(clause)) &&
+            !(
+              (prior?.purpose?.kind === 'available' ||
+                candidates.some((c) => c.all && c.purpose?.kind === 'available')) &&
+              remainingTime.test(clause)
+            )
           )
             warn('有日程未写明具体起止时间，未自动划定时段。')
           previousPart = clause.match(periodWord)?.[0] || previousPart
@@ -702,6 +880,9 @@
           const leading = prefix + before,
             combined = leading + after
           prefix = ''
+          // “全天最多学习两小时” is a quantity, not permission to use
+          // each hour of that date. Leave it for the pacing parser.
+          if (g.all && /小时|分钟|刻钟|\d分|min(?:ute)?s?|hours?|[\d.]h\b/i.test(combined)) continue
           if (otherPerson.test(leading) || otherPerson.test(after)) {
             previousPart = ''
             prior = null
@@ -712,6 +893,15 @@
           const head = purpose(leading),
             tail = purpose(after)
           let p = (tail && !(tokens[i + 1] && /[:为是]$/.test(after)) ? tail : head) || heading
+          if (selectsDays && !p && !after) p = { kind: 'available', label: '限定学习时间' }
+          const specifyDay =
+            g.span &&
+            prior?.all &&
+            prior.purpose?.kind === 'available' &&
+            !previousDate &&
+            /^(?:从|计划从|具体是|即|也就是|具体时间为|具体时间是)$/.test(leading) &&
+            (!p || p.kind === 'available')
+          if (specifyDay) p = prior.purpose
           if (head?.kind === 'blocked' && tail?.kind === 'available' && (i === 0 || previousDate)) p = head
           const negative = noStudy.exec(combined)
           if (negative)
@@ -729,14 +919,17 @@
             warn('有学习限制涉及特定地点或对象，未自动当作可用时段。')
             continue
           }
-          if (/(?:除了?|排除)$/.test(leading)) {
+          if (/(?:除了?|除去|排除)$/.test(leading)) {
             if (!tail || (/^(?:除外|[以之]外)/.test(after) && tail.kind === 'available'))
               p = { kind: 'blocked', label: '明确排除' }
             else if (/^[以之]外/.test(after) && tail.kind === 'blocked')
               p = { kind: 'available', label: '仅此时段' }
           }
           if (head && !tail && /[:为是]$/.test(before)) heading = head
-          if (softTime(combined, p) || /(?:不是|并非)(?:不|没|无)/.test(combined)) {
+          if (
+            softTime(combined, p) ||
+            /(?:不是|并非)(?:不|没|无)|(?:不(?:要|想|是|能|应)?|请勿|别)(?:只|仅)/.test(combined)
+          ) {
             warn('含不确定或偏好措辞的时间未作为硬性限制。')
             continue
           }
@@ -755,7 +948,7 @@
             early = false
           if (g.span) {
             const start = parseClock(g.from, {
-              spoken: before.match(meridian)?.[1],
+              spoken: before.match(meridian)?.[1] || mealPeriod(before, after) || '',
               inherit: previousPart,
               spanStart: true,
             })
@@ -825,8 +1018,22 @@
           if (applies(target) && a < Math.min(b, 1440)) segments.push([a, Math.min(b, 1440)])
           if (b > 1440 && (!dates.length || applies(target - 1)))
             segments.push([Math.max(0, a - 1440), b - 1440])
+          if (selectsDays && p?.kind === 'available' && !early) {
+            hasDayLimit = true
+            selectedDay ||= segments.length > 0
+          }
           if (!segments.length) continue
+          if (specifyDay) candidates.pop()
+          const only =
+            selectsDays || (applies(target) && onlyPrefix.test(leading.replace(/[和及与或]+$/, '')))
           prior = {
+            all: !!g.all,
+            span: !!g.span,
+            exclusive: only,
+            dayException:
+              (!!previousDate || (dates.length && heading?.kind === 'available')) &&
+              /^我?(?:除了?|除去|扣除)(?:[早午晚](?:饭|餐)|午休)?$/.test(leading),
+            scope: dates,
             segments,
             purpose: p,
             spokenContext,
@@ -834,19 +1041,35 @@
             negative: !!negative,
             resume: /继续|接着|恢复/.test(combined),
             allowList:
-              /^(?:和|及|与|还有|以及|或|从|在)?$/.test(before) && /^(?:和|及|与|还有|以及|或)?$/.test(after),
+              (only || /^(?:和|及|与|还有|以及|或|从|在|\/)?$/.test(before)) &&
+              /^(?:和|及|与|还有|以及|或|\/)?$/.test(after),
           }
           candidates.push(prior)
         }
       }
-      let connected = true
+      // A student may say “全天有空” and then spell out the actual
+      // morning/afternoon/evening windows. Keep gaps between listed spans.
+      // A list of activities or exclusions does not narrow the day this way.
+      const broad = candidates[0]
+      if (
+        broad?.all &&
+        broad.purpose?.kind === 'available' &&
+        candidates.length >= 3 &&
+        candidates.slice(1).every((c) => c.scope === broad.scope && c.span && !c.purpose && c.allowList)
+      ) {
+        candidates.shift()
+        for (const c of candidates) c.purpose = broad.purpose
+      }
+      let connected = true,
+        onlyScope = null
       for (let j = 0; j < candidates.length; j++) {
         const c = candidates[j]
         let p = c.purpose
-        if (!p && c.allowList) {
+        if (!p && c.allowList && !c.all) {
           const nearby = []
           for (const step of [-1, 1])
             for (let k = j + step; k >= 0 && k < candidates.length; k += step) {
+              if (candidates[k].all) break
               if (candidates[k].purpose) {
                 nearby.push(candidates[k].purpose)
                 break
@@ -879,15 +1102,40 @@
             warnings.add('时间未区分凌晨和下午，未作为硬性限制。可写“下午两点”或“02:00”。')
           continue
         }
-        if (p?.kind === 'available') lastStudy.push(...c.segments)
-        if (p) for (const [a, b] of c.segments) found[p.kind].push([a, b, p.label])
-        else if (warnings.size < 12) warnings.add('有时间段未说明用于学习还是另有安排，暂未采用。')
+        if (p?.kind === 'available') {
+          lastStudy.push(...c.segments)
+          // A subsequent sentence can qualify “全天” too. Only explicit
+          // availability for the same dates narrows it, never a class or a
+          // single activity such as reading at a particular hour.
+          if (c.all) wholeDays.push([c.scope.join('|'), p.label])
+          else if (c.span && freeHeading.test(p.label)) specified.add(c.scope.join('|'))
+          // “每天可学…，周日只在…学习” is an exception. Apply it to
+          // this date's list only, regardless of sentence order, keeping
+          // every declared block from both the general and specific rules.
+          if (c.exclusive) onlyScope = c.scope
+          if (onlyScope === c.scope) {
+            const priority = c.scope.some((d) => d !== '每天') ? 2 : 1
+            if (priority > exclusivePriority) exclusive.length = 0
+            if (priority >= exclusivePriority) {
+              exclusivePriority = priority
+              for (const [a, b] of c.segments) exclusive.push([a, b, p.label])
+            }
+          }
+        }
+        if (!p) {
+          if (warnings.size < 12) warnings.add('有时间段未说明用于学习还是另有安排，暂未采用。')
+        } else if (!c.all || p.kind === 'blocked') {
+          for (const [a, b] of c.segments) found[p.kind].push([a, b, p.label])
+        }
       }
       heading = null
       previousPart = ''
     }
+    for (const [scope, label] of wholeDays) if (!specified.has(scope)) found.available.push([0, 1440, label])
+    if (hasDayLimit && !selectedDay) found.blocked.push([0, 1440, '不在指定学习日期内'])
     return {
-      available: windows(labelled(found.available)),
+      available: windows(labelled(exclusive.length ? exclusive : found.available)),
+      ...(exclusive.length ? { exclusive: true } : {}),
       blocked: windows(labelled(found.blocked)),
       warnings: [...warnings],
     }
@@ -922,9 +1170,15 @@
       unsafe = true
       return fallback
     }
+    const minSession = pacingLimit(options.minSession, '单次学习下限', 0)
     const maxSession = pacingLimit(options.maxSession, '单次学习上限', 1440)
+    const maxSessions = pacingLimit(options.maxSessions, '每日学习次数上限', 1440)
     const gap = pacingLimit(options.minBreak, '最短休息间隔', 0)
-    const paced = options.maxSession != null || gap > 0
+    const paced = minSession > 0 || options.maxSession != null || options.maxSessions != null || gap > 0
+    if (minSession > maxSession) {
+      warn('单次学习下限 ' + minSession + ' 分钟超过上限 ' + maxSession + ' 分钟，暂停自动安排。')
+      unsafe = true
+    }
     function readIntervals(rows, name, block) {
       const result = []
       if (rows != null && !Array.isArray(rows)) {
@@ -996,6 +1250,8 @@
       }
     }
     const budget = clamp(Math.floor(limit ?? 0) - reservedMinutes, 0, 1440)
+    const sessionBudget = Math.max(0, maxSessions - reservations.size)
+    if (reservations.size > maxSessions) warn('已有课时超过每日学习次数上限，保留原记录。')
     if (options.maxMinutes != null && reservedMinutes > 0)
       warn('当天已保留 ' + reservedMinutes + ' 分钟，本次最多可再安排 ' + budget + ' 分钟。')
     // The original commitment consumes the study budget once. Its break
@@ -1003,6 +1259,7 @@
     const rests = []
     if (firstStart > 0) rests.push([0, firstStart, '前一天学习后休息'])
     if (lastEnd < 1440) rests.push([lastEnd, 1440, '次日学习前休息'])
+    if (reserved.some(([a, b]) => b - a < minSession)) warn('已有时段不足单次学习下限，保留原记录。')
     if (reserved.some(([a, b]) => b - a > maxSession)) warn('已有时段超过单次学习上限，保留原记录。')
     if (gap) {
       let last = null
@@ -1016,8 +1273,11 @@
     const hasLocal = list(options.available).length > 0,
       hasRemote = list(draft.available).length > 0
     const noWindows = !hasLocal && !hasRemote
-    const allowed = hasLocal && hasRemote ? intersect(local, remote) : hasLocal ? local : remote
-    if (hasLocal && hasRemote && !allowed.length) warn('明确的学习窗口与草稿没有交集，不另造可用时间。')
+    // A weekly draft may echo only the hours it used. Explicit student
+    // windows take precedence on request, never over either set of blocks.
+    const intersectBoth = hasLocal && hasRemote && options.preferLocalWindows !== true
+    const allowed = intersectBoth ? intersect(local, remote) : hasLocal ? local : remote
+    if (intersectBoth && !allowed.length) warn('明确的学习窗口与草稿没有交集，不另造可用时间。')
     if (noWindows && list(draft.slots).length) warn('没有明确可用的学习窗口，未将任务本身视作空闲时间。')
     const display =
       unsafe || after === null ? [] : subtract(allowed, merge([...blocked, [0, after, '已过时间']]))
@@ -1088,6 +1348,10 @@
         reject(s, '单日候选超过 120 项。')
         continue
       }
+      if (b - a < minSession) {
+        reject(s, '原任务只有 ' + (b - a) + ' 分钟，不足单次学习下限 ' + minSession + ' 分钟。')
+        continue
+      }
       if (b - a > maxSession) {
         reject(s, '完整任务需 ' + (b - a) + ' 分钟，超过单次学习上限 ' + maxSession + ' 分钟。')
         continue
@@ -1139,11 +1403,19 @@
     for (const t of tasks) {
       const next = new Map()
       const add = (c) => {
-        const key = c.used + '|' + c.left.map((w) => w[0] + '-' + w[1]).join(',')
+        const key =
+          (options.maxSessions == null ? '' : c.count + '|') +
+          c.used +
+          '|' +
+          c.left.map((w) => w[0] + '-' + w[1]).join(',')
         const old = next.get(key)
         if (!old || compare(c, old) < 0) next.set(key, c)
       }
       for (const path of beam) {
+        if (path.count >= sessionBudget) {
+          add({ ...path, positions: [...path.positions, null] })
+          continue
+        }
         if (
           !paced ||
           !t.locked ||
@@ -1201,6 +1473,7 @@
       if (pos === null) {
         let why = '剩余窗口不足，或与其他任务冲突。'
         if (unsafe || after === null) why = '时间限制信息不完整。'
+        else if (best.count >= sessionBudget) why = '当天最多学习 ' + maxSessions + ' 次，已计入保留的课时。'
         else if (gap && (best.count || rests.length) && best.used + len <= budget) {
           why =
             (locked ? '原定时段不可移动。' : '') +
@@ -1304,17 +1577,60 @@
   const paceCycle =
     /^(?:每(?:次|轮|段)?|(?=学[^,、]{1,24}后))(?:连续)?(?:学习?|自习|专注(?:学习)?)(?:满|够)?([^,、]{1,24}?)(?:之后|以后|后)?[,、]?((?:就|都|应|再|要|需|必须|然后|至少|最少){0,4}(?:休息|歇一歇|歇|停歇)[^,、]{1,30})$/
   const between =
-    /^(?:(?:(?:相邻的?|每)?(?:两|2|各)?(?:次|段|个)?(?:学习|自习)(?:时间段|时段|任务|单元|段)?|(?:相邻的?|每)?(?:两|2)(?:个任务|段)|相邻的?(?:任务|时段)|段)(?:之间|中间|间(?!隔)|(?=间隔))|每(?:次|段|轮)学习(?:完|结束)?(?:之后|以后|后))/
+    /^(?:(?:(?:相邻的?|每)?(?:两|2|各)?(?:次|段|个)?(?:学习|自习)(?:时间段|时段|任务|单元|段)?|(?:相邻的?|每)?(?:两|2)(?:个任务|段)|相邻的?(?:任务|时段)|段)(?:之间|中间|间(?!隔)|(?=间隔))|每(?:次|段|轮)学习(?:完|结束)?(?:之后|以后|后)|课间(?=.{0,6}(?:休息|间隔)))/
   const paceSoft =
     /[?「」“”"『』]|比如|例如|举例|例子|示例|假设|假如|如果|倘若|或者|二选一|随意|弹性|不固定|不强制|不要求|不希望|不想|不再|不用|不需要|不必|无需|不要按|不要套|不是|并非|取消|作废|仅供|参考|可选|建议|偏好|偏爱|喜欢|习惯|往常|平时|通常|一般|以前|过去|原来|原先|曾经|之前|上学期|阶段|番茄|试试|试着|能否|可否|可以吗|能不能|行吗|是否|看状态/
   const paceHint = (t) =>
     /(?:分钟|小时|刻钟|[\d一二两三四五六七八九十百]分|min|hour|h\b)/i.test(t) &&
-    /(?:每学|每次|单次|每段|单段|每轮|连续学|间隔|(?:任务|段)之?间|学.{0,30}(?:休息|分钟后|小时后)|最多|至多|最长|不.{0,2}超|上限|只能|控制在|限制在|以内|以下)/.test(
+    /(?:每学|每次|单次|每段|单段|每轮|连续学|间隔|课间.{0,6}休息|(?:任务|段)之?间|学.{0,30}(?:休息|分钟后|小时后)|最多|至多|最长|不.{0,2}超|上限|只能|控制在|限制在|以内|以下)/.test(
       t,
     )
   function durationLimit(s) {
     const n = /^[一二两三]刻钟$/.test(s) ? chinese(s[0]) * 15 : durationText(s)
     return Number.isInteger(n) && n > 0 && n <= 1440 ? n : null
+  }
+  // A course count is distinct from a minute budget. Keep both constraints
+  // when stated. Never infer counts from exercise repetitions or activities.
+  const countHint =
+    /(?:每天|一天|单日|当天|全天|最多|只允许|只排|只上|只安排).{0,22}(?:次|节|堂|个学习时段|只学|仅学|只允许学)/
+  const countRule =
+    /^(?:每天|一天|单日|当天|全天)(?:的)?(?:学习次数|学习|排课|自习)?(最多|至多|只允许|只能|只|仅限|仅|不超过|不能超过|不得超过|上限为|限)?(安排学习|安排|排|上|学习|学|自习|复习)?([0-9零〇一二两三四五六七八九十]{1,3})(?:次(?:课|学习|自习)?|节(?:课)?|堂(?:课)?|个学习时段)$/
+  function sessionCount(t) {
+    const body = t.replace(/^((?:每天|一天|单日|当天|全天))(?:共|合计|累计|总计|一共|总共)/, '$1')
+    const exact = /^(.*(?:次|节|堂))(.{1,18}?)(?:的)?课$/.exec(body)
+    const length = exact && durationLimit(exact[2])
+    const m = countRule.exec(length ? exact[1] : body)
+    if (!m || (!m[1] && m[2] === '上')) return null
+    const n = countText(m[3])
+    if (!Number.isInteger(n) || n < 0 || n > 64) return null
+    return length ? { maxSessions: n, minSession: length, maxSession: length } : { maxSessions: n }
+  }
+  // Require both a *session* and an explicit bound. A daily target, a
+  // suggested length, or the duration of a break cannot set a study floor.
+  const sessionActivity = /^(?:连续|连贯地?)?(?:学习?|自习|专注(?:学习)?|做题|刷题|练习|复习|预习|看书)/
+  const sessionLower = /^(?:至少|最少|最短|下限|不(?:能|得|可|要)?(?:少于|低于|短于))(?:为|是|要|需|有|:)?/
+  function sessionBound(text) {
+    let body = text.replace(/^每天(?=每|单|一次)/, '')
+    const action = sessionActivity.exec(body)?.[0]
+    if (action) body = body.slice(action.length)
+    const unit = /^(?:(?:每|单)(?:次|段|轮)|一次|每个学习(?:时段|单元))(?:的)?/.exec(body)
+    if (!unit && !/^(?:连续|连贯)/.test(action || '')) return null
+    body = body
+      .slice(unit?.[0].length || 0)
+      .replace(/^(?:都|要|必须|需){0,2}/, '')
+      .replace(sessionActivity, '')
+      .replace(/^(?:的)?(?:学习)?(?:时长|时间|时段)/, '')
+    const floor = sessionLower.test(body) || /(?:起步?|以上)$/.test(body)
+    const ceiling = paceUpper.test(body) || /(?:以内|以下)$/.test(body)
+    if (floor === ceiling) return null
+    const n = durationLimit(
+      body
+        .replace(floor ? sessionLower : paceUpper, '')
+        .replace(/^持续/, '')
+        .replace(sessionActivity, '')
+        .replace(/(?:起步?|以上|以内|以下)$/, ''),
+    )
+    return n ? { [floor ? 'minSession' : 'maxSession']: n } : null
   }
   function restLimit(text) {
     const t = text
@@ -1325,7 +1641,7 @@
       .replace(/(?:的)?(?:休息时间|休息|间隔)$/, '')
     return durationLimit(t)
   }
-  function paceClause(t, dated) {
+  function paceClause(t, dated, allowDailyShorthand = false) {
     t = t.replace(/^每天(?=每|单次|单段|连续学)/, '')
     const cycle = paceCycle.exec(t)
     if (cycle) {
@@ -1355,7 +1671,8 @@
       .replace(/^(?:安排|持续|允许)/, '')
     // In the study profile, isolated “每段不超过…” is a common shorthand.
     // An explicit activity before the unit would fail the anchored match.
-    if (!first && !paceStudy.test(body) && !/^(?:每|单)(?:段|次)/.test(t)) return null
+    if (!first && !paceStudy.test(body) && !/^(?:每|单)(?:段|次)/.test(t) && !(allowDailyShorthand && daily))
+      return null
     const n = durationLimit(body.replace(paceStudy, '').replace(/(?:以内|以下)$/, ''))
     return n ? { [session ? 'maxSession' : 'maxDaily']: n } : null
   }
@@ -1374,10 +1691,11 @@
       for (const sentence of line.split(/[。;!]+/)) if (sentence) yield heading + sentence
     }
   }
-  function pacing(text, date, anchor = date) {
+  function pacing(text, date, anchor = date, { includeMinimum = false } = {}) {
     const target = ordinal(date, true),
       base = ordinal(anchor, true)
     const out = { maxSession: null, minBreak: null, maxDaily: null, warnings: [] }
+    if (includeMinimum) out.minSession = null
     if (typeof text !== 'string' || !text.trim()) return out
     const values = {},
       warnings = new Set()
@@ -1386,8 +1704,22 @@
       /(?:而且|并且|同时|且|并)(?=每|单|两次|两段|学习时段|相邻|连续)/g,
       ',',
     )
-    for (const sentence of paceSentences(original)) {
-      if (!paceHint(sentence)) continue
+    const hinted = (t) =>
+      paceHint(t) ||
+      (includeMinimum && countHint.test(t)) ||
+      (includeMinimum &&
+        /一次|连贯|连续|每个学习(?:时段|单元)/.test(t) &&
+        /至少|最少|最短|下限|少于|低于|短于|起步?|以上/.test(t))
+    for (const line of paceSentences(original)) {
+      if (!hinted(line)) continue
+      // “做题喜欢连贯性的，一次至少半小时” has a distinct explicit
+      // instruction. Keep examples, hypothetical statements and negations soft.
+      const sentence = includeMinimum
+        ? line.replace(
+            /(^|[,、])我?(?:做题|学习|刷题)?喜欢(?:做题|学习|刷题)?(?:连贯|连续)(?:性|一点)?的?(?=[,、])/,
+            '$1',
+          )
+        : line
       const soft =
         ambiguous.test(sentence) ||
         paceSoft.test(sentence) ||
@@ -1401,7 +1733,9 @@
         sentence,
       )
       const clauses = sentence.split(/[,、]+/)
-      let dates = []
+      let dates = [],
+        afterCount = -1,
+        adjacent = -1
       for (let i = 0; i < clauses.length; i++) {
         let t = clauses[i]
           .replace(/^(?:我|本人|请|帮我|给我|要求|必须|规定|学习节奏|学习要求|现在|:){0,6}/, '')
@@ -1414,7 +1748,20 @@
         if (here.length) dates = here
         if (dates.length && !dates.some((d) => matchesDate(d, target, base))) continue
         t = t.replace(/^(?:我|请|都|要求|必须|:){0,4}/, '')
-        if (!paceHint(t)) continue
+        // “每次至少半小时，最多一小时” shares the same unit. Never
+        // carry it into another date, another sentence or a daily amount.
+        if (adjacent === i && !here.length && (sessionLower.test(t) || paceUpper.test(t))) t = '每次' + t
+        const dated = dates.length === 1 && !/工作日|周末|(?:至|-|到|~|—|–|→)/.test(dates[0])
+        const count =
+          includeMinimum &&
+          (sessionCount(t) ||
+            (dated && /^(?:最多|只允许|只排|只上|只安排)/.test(t) && sessionCount('当天' + t)))
+        const exact = afterCount === i && !here.length && /^(?:每次|每节课?|每堂课?)(?:学习)?(.+)$/.exec(t)
+        const exactMinutes = exact && durationLimit(exact[1])
+        if (includeMinimum)
+          t = t.replace(/^((?:每天|一天|单日|当天|全天))(?:只允许|仅|只)(?=学习?)/, '$1最多')
+        if (!hinted(t) && !exactMinutes) continue
+        if (!count && !exactMinutes && !paceHint(t) && countHint.test(t)) continue
         if (soft || (unrelated && !/学|自习|专注/.test(t))) {
           warnings.add('有学习节奏带有条件、示例或偏好，保留原话，未自动设为时长限制。')
           continue
@@ -1425,13 +1772,24 @@
           t = pair
           i++
         }
-        const choice = paceClause(t, dates.length > 0)
+        if (count) afterCount = i + 1
+        const choice =
+          count ||
+          (exactMinutes && { minSession: exactMinutes, maxSession: exactMinutes }) ||
+          (includeMinimum && sessionBound(t)) ||
+          paceClause(t, dates.length > 0, includeMinimum)
+        if (includeMinimum && (choice?.minSession || (choice?.maxSession && !choice.minBreak)))
+          adjacent = i + 1
         const groupTotal =
           choice?.maxDaily &&
           !/^(?:每天|一天|单日|当天|全天)/.test(t) &&
           (dates.length > 1 || dates.some((d) => /工作日|周末|周.+(?:至|-|到|~)/.test(d)))
         if (!choice || groupTotal) {
-          warnings.add('有学习节奏未明确单次上限、休息间隔或每天总量，暂未自动限制。')
+          warnings.add(
+            includeMinimum
+              ? '有学习节奏未明确单次时长限制、休息间隔或每天总量，暂未自动限制。'
+              : '有学习节奏未明确单次上限、休息间隔或每天总量，暂未自动限制。',
+          )
           continue
         }
         for (const [key, n] of Object.entries(choice)) {
@@ -1441,10 +1799,22 @@
         }
       }
     }
-    const names = { maxSession: '单次学习上限', minBreak: '休息间隔', maxDaily: '每天学习上限' }
+    const names = {
+      maxSessions: '每天学习次数上限',
+      minSession: '单次学习下限',
+      maxSession: '单次学习上限',
+      minBreak: '休息间隔',
+      maxDaily: '每天学习上限',
+    }
     for (const [key, { limits }] of Object.entries(values)) {
       if (limits.size === 1) out[key] = [...limits][0]
       else warnings.add(names[key] + '出现多个不同数值，暂未自动限制。')
+    }
+    if (out.minSession && out.maxSession != null && out.minSession > out.maxSession) {
+      warnings.add(
+        '单次学习下限 ' + out.minSession + ' 分钟超过上限 ' + out.maxSession + ' 分钟，暂只采用上限。',
+      )
+      out.minSession = null
     }
     out.warnings = [...warnings]
     return out

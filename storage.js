@@ -25,6 +25,7 @@ const emptyStudy = () => ({
   composer: Studio.empty(),
   labComposer: { ...Studio.empty(), mode: 'experiment' },
   model: 'deepseek-flash',
+  inlineExperiments: true,
   planner: Strategy.initial(),
 })
 const asRequest = (r) =>
@@ -80,6 +81,7 @@ function validateBook(y) {
     StudyBook.unique(y.spaces) &&
     y.spaces.every(StudyBook.valid) &&
     StudyBook.composer(y.composer, 'study') &&
+    (y.inlineExperiments == null || typeof y.inlineExperiments === 'boolean') &&
     StudyBook.composer(y.labComposer, 'experiment') &&
     ['custom', 'attempts', 'docs', 'links', 'projects', 'tasks', 'exams', 'events'].every((k) =>
       Array.isArray(y[k]),
@@ -153,6 +155,7 @@ function parseBook(raw) {
     return v
   })
 }
+const courseCheckpointKey = 'v2-course-checkpoint'
 async function bootStudy() {
   try {
     const scope = typeof ModelClient === 'undefined' ? '' : ModelClient.scope || ''
@@ -312,6 +315,9 @@ async function writeStudy() {
         for (const [id, value] of records) {
           if (!value) {
             files.delete(id)
+            // A partial index may mention the deleted file. Invalidate it
+            // atomically with the original, keeping the completed study log.
+            store.delete(courseCheckpointKey)
             continue
           }
           try {
@@ -653,6 +659,7 @@ function mergeBooks(y) {
   if (fresh) {
     next.rememberProfile = y.rememberProfile === true
     next.model = y.model
+    next.inlineExperiments = y.inlineExperiments !== false
     next.theme = y.theme === 'dark' ? 'dark' : 'light'
     next.last = y.last || null
     next.examDate = /^\d{4}-\d\d-\d\d$/.test(y.examDate) ? y.examDate : ''

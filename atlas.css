@@ -222,7 +222,7 @@
   margin-top: auto;
   padding-top: 7px;
 }
-#atlas .atlas-prose {
+:is(#atlas, .room-sheet) .atlas-prose {
   font-size: 15px;
   line-height: 1.9;
   white-space: pre-wrap;
@@ -341,7 +341,7 @@
   padding-bottom: 0;
 }
 #atlas .atlas-topics,
-#atlas .atlas-sources {
+:is(#atlas, .room-sheet) .atlas-sources {
   display: flex;
   flex-wrap: wrap;
   gap: 7px;
@@ -361,7 +361,7 @@
   color: var(--accent);
   border-color: var(--accent);
 }
-#atlas .atlas-ref {
+:is(#atlas, .room-sheet) .atlas-ref {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -374,17 +374,17 @@
   font-size: 12px;
   color: var(--muted);
 }
-#atlas .atlas-ref:hover {
+:is(#atlas, .room-sheet) .atlas-ref:hover {
   color: var(--accent);
   border-color: var(--accent);
 }
-#atlas .atlas-ref b {
+:is(#atlas, .room-sheet) .atlas-ref b {
   padding: 1px 5px;
   border-radius: 4px;
   color: var(--accent);
   background: var(--tint);
 }
-#atlas .atlas-ref span {
+:is(#atlas, .room-sheet) .atlas-ref span {
   max-width: 34ch;
   white-space: nowrap;
   overflow: hidden;
@@ -403,11 +403,11 @@
   min-height: 76px;
   line-height: 1.7;
 }
-#atlas .atlas-note {
+:is(#atlas, .room-sheet) .atlas-note {
   display: grid;
   gap: 4px;
 }
-#atlas .atlas-note b {
+:is(#atlas, .room-sheet) .atlas-note b {
   font-size: 13px;
   color: var(--accent);
 }
@@ -417,7 +417,7 @@
 #atlas .atlas-formula {
   gap: 12px;
 }
-#atlas .atlas-math {
+:is(#atlas, .room-sheet) .atlas-math {
   border-radius: 10px;
   background: var(--at-bg);
   padding: 18px;
@@ -428,15 +428,15 @@
   text-align: center;
   line-height: 1.9;
 }
-#atlas .atlas-math .katex-display {
+:is(#atlas, .room-sheet) .atlas-math .katex-display {
   margin: 0;
 }
-#atlas .atlas-prose .katex-display {
+:is(#atlas, .room-sheet) .atlas-prose .katex-display {
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
 }
-#atlas .atlas-math .literal {
+:is(#atlas, .room-sheet) .atlas-math .literal {
   display: block;
   white-space: pre-wrap;
   text-align: left;
@@ -493,7 +493,7 @@
   #atlas .atlas-list {
     padding: 15px;
   }
-  #atlas .atlas-math {
+  :is(#atlas, .room-sheet) .atlas-math {
     padding: 15px;
     font-size: 15px;
   }
@@ -505,4 +505,50 @@
   #atlas .btn {
     font-size: 13px;
   }
+}
+
+.room-sheet {
+  --at-bg: color-mix(in srgb, var(--accent) 6%, var(--panel));
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+.room-sheet .sheet-find {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  margin-block: 12px;
+}
+.room-sheet .sheet-find input {
+  min-width: 0;
+  font-size: 16px;
+}
+.room-sheet article {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-block: 20px;
+  border-top: 1px solid var(--border);
+}
+.room-sheet h3 {
+  margin: 0;
+  font-size: 17px;
+}
+.room-sheet .atlas-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.room-sheet .atlas-ref {
+  min-height: 40px;
+}
+.room-sheet .atlas-note,
+.room-sheet .atlas-prose {
+  min-width: 0;
+}
+.room-sheet .atlas-prose {
+  overflow-x: auto;
+}
+.room-sheet .atlas-prose .katex-display {
+  margin: 0;
 }

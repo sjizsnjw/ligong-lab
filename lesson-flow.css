@@ -1,0 +1,155 @@
+/* The schedule and course reader share the existing paper and ink palette. */
+.upcoming-lesson {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 15px 26px;
+  margin: 0 0 18px;
+  padding: clamp(18px, 2.7vw, 30px);
+  border-radius: 17px;
+  background: linear-gradient(105deg, var(--tint), var(--panel) 80%);
+}
+.upcoming-lesson > div {
+  flex: 1 1 250px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.upcoming-lesson h2 {
+  margin: 6px 0;
+}
+.upcoming-lesson p {
+  margin: 0;
+}
+.upcoming-time {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+#composer[hidden] {
+  display: none;
+}
+#design .inline-choice {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 44px;
+  cursor: pointer;
+  line-height: 1.55;
+}
+#design .inline-choice small {
+  font-weight: 400;
+  color: var(--muted);
+  display: inline-block;
+  margin-inline-start: 12px;
+}
+#inline-experiments {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-items: center start;
+  flex: 0 0 auto;
+  width: 42px;
+  height: 25px;
+  border-radius: 30px;
+  background: var(--muted);
+  padding: 0 3px;
+  margin: 0;
+  cursor: pointer;
+  border: 0;
+}
+#inline-experiments:checked {
+  background: var(--accent);
+}
+#inline-experiments::before {
+  content: '';
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 2px #122d3826;
+}
+#inline-experiments:checked::before {
+  transform: translateX(17px);
+}
+#inline-experiments:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.lesson-target,
+.lesson-target summary {
+  font-size: 14px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.lesson-target summary {
+  padding: 6px 0;
+}
+.lesson-shortcuts.actions {
+  gap: 8px;
+  margin: 15px 0 2px;
+}
+.lesson-shortcuts .btn {
+  color: var(--accent);
+  background: var(--tint);
+  padding: 7px 14px;
+  border-radius: 30px;
+  min-height: 40px;
+}
+.symbol-guide {
+  margin: 14px 0 0;
+  overflow-wrap: anywhere;
+}
+.symbol-guide > div {
+  display: grid;
+  grid-template-columns: minmax(82px, 20%) 1fr;
+  gap: 14px;
+  padding: 14px 0;
+  border-top: 1px solid var(--border);
+}
+.symbol-guide dt {
+  color: var(--accent);
+  font-size: 17px;
+  font-weight: 600;
+}
+.symbol-guide dt,
+.symbol-guide dd {
+  min-width: 0;
+  margin: 0;
+  overflow-x: auto;
+  line-height: 1.8;
+}
+.symbol-guide dd > div > span:first-child {
+  color: var(--muted);
+  font-size: 13px;
+  margin-right: 12px;
+}
+@media (max-width: 560px) {
+  #design .inline-choice small {
+    display: block;
+    margin: 2px 0 0;
+  }
+  .upcoming-lesson button {
+    width: 100%;
+  }
+  .lesson-shortcuts .btn {
+    padding-inline: 10px;
+    min-height: 44px;
+  }
+  .symbol-guide > div {
+    grid-template-columns: auto;
+    gap: 4px;
+  }
+}
+@media (forced-colors: active) {
+  #inline-experiments {
+    appearance: auto;
+  }
+  #inline-experiments::before {
+    display: none;
+  }
+}

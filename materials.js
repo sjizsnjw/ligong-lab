@@ -40,7 +40,9 @@
       )
     )
       return 'text'
-    fail('暂不支持该格式。可使用 ICS、PDF、DOCX、PPTX、XLSX、文本、代码、JPEG、PNG、WebP 或本机支持的 HEIC 和 HEIF。')
+    fail(
+      '暂不支持该格式。可使用 ICS、PDF、DOCX、PPTX、XLSX、文本、代码、JPEG、PNG、WebP 或本机支持的 HEIC 和 HEIF。',
+    )
   }
 
   // Only busy ranges may leave this reader. Do not cache calendar contents as source text.
@@ -67,12 +69,18 @@
       if (!warnings.includes(message)) warnings.push(message)
     }
     let total = 0
-    const add = (label, s, image = false) => {
+    const add = (label, s, image = false, figures = []) => {
       const text = clean(s)
       if (pages.length >= maxPages) fail('资料超过 800 页，请分段导入。')
       if (text.length > maxPage) fail(label + ' 的文本超过 24 万字，请分成较小的页面或数据表。')
       if ((total += text.length) > maxText) fail('资料总文本超过 300 万字，请分段导入。')
-      pages.push({ number: pages.length + 1, label, text, ...(image ? { image: true } : {}) })
+      pages.push({
+        number: pages.length + 1,
+        label,
+        text,
+        ...(image || figures.length ? { image: true } : {}),
+        ...(figures.length ? { figures } : {}),
+      })
     }
     const progress = (i, n, label) => onProgress(i, n, label)
     if (kind === 'calendar') {
@@ -97,7 +105,6 @@
       } finally {
         bmp.close()
       }
-      warn('图片不含可检索文字。选中图片后才会交给视觉模型。')
     } else if (kind === 'pdf') {
       await readPDF(file, { add, warn, progress })
     } else if (kind === 'text') {
@@ -175,7 +182,7 @@
     }
   }
 
-  async function pageImage(file, pageNumber = 1) {
+  async function pageImage(file, pageNumber = 1, figure = 1) {
     const kind = kindOf(file),
       num = Number(pageNumber)
     if (!Number.isInteger(num) || num < 1) fail('请指定有效页码。')
@@ -187,22 +194,122 @@
         src.close()
       }
     }
-    if (kind !== 'pdf') fail('仅支持 PDF 的有效页和图片原图。')
-    return withPDF(file, async (doc, api) => {
-      if (num > doc.numPages) fail('页码超过这份 PDF 的范围。')
-      const page = await doc.getPage(num)
-      const base = page.getViewport({ scale: 1 })
-      return toJpeg(
-        base.width,
-        base.height,
-        async (ctx, w, h) => {
-          const viewport = page.getViewport({ scale: Math.min(w / base.width, h / base.height) })
-          await page.render({ canvasContext: ctx, viewport, annotationMode: api.AnnotationMode.DISABLE })
-            .promise
+    if (kind === 'docx' || kind === 'pptx') return (await pageImages(file, [num], undefined, [figure]))[0]
+    if (kind !== 'pdf') fail('这份资料没有可附上的图片。')
+    return (await pageImages(file, [num]))[0]
+  }
+  // A batch owns a single PDF worker. Render one page at a time, releasing
+  // the operator list and canvas before decoding the next scan.
+  async function pageImages(file, numbers, signal, indices = []) {
+    if (!Array.isArray(numbers) || numbers.length > 24 || numbers.some((n) => !Number.isInteger(n) || n < 1))
+      fail('请指定有效的附图页码。')
+    signal?.throwIfAborted()
+    if (!numbers.length) return []
+    const kind = kindOf(file)
+    if (kind === 'docx' || kind === 'pptx') {
+      const zip = await officePackage(file)
+      const pictures = []
+      // Resolve local relationships afresh. Never treat a client-supplied
+      // media filename or external hyperlink as a readable image.
+      await readOffice(
+        file,
+        kind,
+        {
+          add: (_label, _text, _image, items = []) => pictures.push(items),
+          progress: () => signal?.throwIfAborted(),
+          warn: () => {},
         },
-        true,
+        zip,
       )
+      const encoded = new Map(),
+        result = []
+      for (const [i, page] of numbers.entries()) {
+        signal?.throwIfAborted()
+        const index = indices[i] ?? 1
+        if (!Number.isInteger(index) || index < 1) fail('请选择有效的内嵌图编号。')
+        const name = pictures[page - 1]?.[index - 1]
+        if (!name) fail('这页没有选中的内嵌图，请重新查看原文。')
+        if (!encoded.has(name)) {
+          const input = new File([await zip.binary(name)], name.split('/').at(-1))
+          const photo = await bitmap(input)
+          try {
+            encoded.set(name, await photoPreview(photo))
+          } finally {
+            photo.close()
+          }
+        }
+        result.push(encoded.get(name))
+      }
+      return result
+    }
+    if (kind !== 'pdf') {
+      if (numbers.length !== 1 || numbers[0] !== 1) fail('请指定有效的图片页码。')
+      return [await pageImage(file)]
+    }
+    return withPDF(file, async (doc, api) => {
+      const result = []
+      for (const num of numbers) {
+        signal?.throwIfAborted()
+        if (num > doc.numPages) fail('页码超过这份 PDF 的范围。')
+        const page = await doc.getPage(num)
+        try {
+          const base = page.getViewport({ scale: 1 })
+          result.push(
+            await toJpeg(
+              base.width,
+              base.height,
+              async (ctx, w, h) => {
+                const viewport = page.getViewport({ scale: Math.min(w / base.width, h / base.height) })
+                const task = page.render({
+                  canvasContext: ctx,
+                  viewport,
+                  annotationMode: api.AnnotationMode.DISABLE,
+                })
+                const cancel = () => task.cancel()
+                signal?.addEventListener('abort', cancel, { once: true })
+                try {
+                  await task.promise
+                } finally {
+                  signal?.removeEventListener('abort', cancel)
+                }
+              },
+              true,
+            ),
+          )
+        } finally {
+          page.cleanup()
+        }
+      }
+      signal?.throwIfAborted()
+      return result
     })
+  }
+  // An unusually dense scan can overrun a model reply even as a one-page
+  // request. Use overlapping horizontal bands of the already authorized
+  // raster. No neighbouring pages or original image metadata are added.
+  async function imageBand(url, range, signal) {
+    const [top, bottom] = range || []
+    if (
+      ![top, bottom].every(Number.isInteger) ||
+      top < 0 ||
+      bottom > 1000 ||
+      top >= bottom ||
+      !/^data:image\/jpeg;base64,/.test(url)
+    )
+      fail('局部原图范围无效。')
+    signal?.throwIfAborted()
+    const img = new Image()
+    img.src = url
+    await img.decode()
+    try {
+      signal?.throwIfAborted()
+      const width = img.naturalWidth
+      const y = Math.floor((img.naturalHeight * top) / 1000)
+      const h = Math.ceil((img.naturalHeight * bottom) / 1000) - y
+      return await toJpeg(width, h, (ctx, w, height) => ctx.drawImage(img, 0, y, width, h, 0, 0, w, height))
+    } finally {
+      img.removeAttribute('src')
+    }
   }
   async function toJpeg(w, h, paint, vector = false) {
     if (!Number.isFinite(w + h) || w <= 0 || h <= 0) fail('图片页尺寸无效。')
@@ -225,8 +332,7 @@
       canvas.width = canvas.height = 0
     }
   }
-  const heifHint =
-    '这张 HEIC 或 HEIF 照片无法在当前浏览器解码。请在相册中导出为 JPEG，或将照片截图后上传。'
+  const heifHint = '这张 HEIC 或 HEIF 照片无法在当前浏览器解码。请在相册中导出为 JPEG，或将照片截图后上传。'
   const tooLarge = '图片尺寸过大。请先裁剪、缩小照片，或上传截图。'
   const fullPixels = 48000000
   function checkPhotoSize(w, h) {
@@ -237,12 +343,16 @@
   function heifSize(raw, v, ascii) {
     // Walk only ftyp and meta/iprp/ipco/ispe. Never interpret compressed
     // image bytes as metadata. Check every declared tile and display size.
-    let budget = 4096, type = '', w = 0, h = 0
+    let budget = 4096,
+      type = '',
+      w = 0,
+      h = 0
     function boxes(at, end, level) {
       while (at < end) {
         if (--budget < 0 || end - at < 8) fail(heifHint)
         const tag = ascii(at + 4, 4)
-        let size = v.getUint32(at), body = at + 8
+        let size = v.getUint32(at),
+          body = at + 8
         if (size === 1) {
           if (end - at < 16 || v.getUint32(at + 8)) fail(heifHint)
           size = v.getUint32(at + 12)
@@ -265,7 +375,8 @@
           boxes(body, next, level + 1)
         } else if (level === 3 && tag === 'ispe') {
           if (next - body < 12) fail(heifHint)
-          const width = v.getUint32(body + 4), height = v.getUint32(body + 8)
+          const width = v.getUint32(body + 4),
+            height = v.getUint32(body + 8)
           checkPhotoSize(width, height)
           if (width * height > w * h) {
             w = width
@@ -347,12 +458,13 @@
     // Request only one dimension to preserve the browser's EXIF orientation.
     if (typeof createImageBitmap === 'function') {
       try {
-        source = scale < 1
-          ? await createImageBitmap(input, {
-              resizeWidth: Math.min(h, Math.max(1, Math.round(w * scale))),
-              resizeQuality: 'high',
-            })
-          : await createImageBitmap(input)
+        source =
+          scale < 1
+            ? await createImageBitmap(input, {
+                resizeWidth: Math.min(h, Math.max(1, Math.round(w * scale))),
+                resizeQuality: 'high',
+              })
+            : await createImageBitmap(input)
       } catch {}
     }
     if (!source) {
@@ -378,8 +490,16 @@
       close()
       fail(tooLarge)
     }
-    const rotated = (w > h) !== (width > height)
-    return { source, width, height, originalWidth: rotated ? h : w, originalHeight: rotated ? w : h, close, heif }
+    const rotated = w > h !== width > height
+    return {
+      source,
+      width,
+      height,
+      originalWidth: rotated ? h : w,
+      originalHeight: rotated ? w : h,
+      close,
+      heif,
+    }
   }
   async function photoPreview(photo) {
     try {
@@ -1012,7 +1132,7 @@
     })
   }
 
-  // OOXML uses ZIP. Only the requested XML parts are inflated; no archive
+  // OOXML uses ZIP. Only requested XML and eligible images are inflated. No archive
   // entries are written to disk. Check actual decompressed bytes as they arrive.
   const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
     for (let i = 0; i < 8; i++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1
@@ -1077,7 +1197,7 @@
       index = next
     }
     if (index !== stop) bad()
-    async function xml(name) {
+    async function binary(name) {
       const entry = files.get(name)
       if (!entry) fail('缺失 Office 文档组件，请检查文件格式。')
       const { offset, crc, method, size, packed } = entry
@@ -1118,6 +1238,10 @@
         bytes = output.subarray(0, writer)
       } else if (method !== 0) fail('文档使用了不支持的压缩方法。')
       if (bytes.length !== size || crc32(bytes) !== crc) bad()
+      return bytes
+    }
+    async function xml(name) {
+      const bytes = await binary(name)
       let text
       try {
         text =
@@ -1137,7 +1261,7 @@
       if (tree.getElementsByTagNameNS('*', 'parsererror').length) fail('Office 文件中的 XML 无效。')
       return tree
     }
-    return { names: [...files.keys()], has: (name) => files.has(name), xml }
+    return { names: [...files.keys()], has: (name) => files.has(name), xml, binary }
   }
   const nodes = (root, tag) => (root ? Array.from(root.getElementsByTagNameNS('*', tag)) : [])
   const first = (root, tag) => root?.getElementsByTagNameNS('*', tag)[0]
@@ -1167,12 +1291,74 @@
     return rels
   }
 
+  // Never walk the media folder as a gallery. It can contain deleted or
+  // cropped originals, slide masters, notes and other non-visible material.
+  function visiblePictures(shapes, rels, warn, bounds) {
+    const map = new Map()
+    const skip = () => warn('部分嵌图经过裁剪、隐藏、特殊排版或格式不支持，未附原图。可用导出的 PDF 核对。')
+    for (const pic of nodes(shapes, 'pic')) {
+      const fill = child(pic, 'blipFill')
+      const blip = child(fill, 'blip')
+      const media = rels.get(attr(blip, 'embed'))
+      if (!media || !/^(?:word|ppt)\/media\/[^/]+\.(?:png|jpe?g|webp)$/i.test(media)) {
+        skip()
+        continue
+      }
+      const prop = child(pic, 'spPr')
+      const transform = child(prop, 'xfrm')
+      const rect = child(fill, 'srcRect')
+      const hidden = attr(first(pic, 'cNvPr'), 'hidden')
+      const geom = attr(child(prop, 'prstGeom'), 'prst')
+      const more = Array.from(blip.children).some((node) => node.localName !== 'extLst')
+      let safe =
+        !more &&
+        !['true', '1'].includes(hidden) &&
+        (!geom || geom === 'rect') &&
+        !child(prop, 'custGeom') &&
+        !child(fill, 'tile') &&
+        !(rect && ['l', 't', 'r', 'b'].some((side) => Number(attr(rect, side) || 0) !== 0)) &&
+        !['rot', 'flipH', 'flipV'].some((k) => !['', '0', 'false'].includes(attr(transform, k) || ''))
+      for (
+        let parent = pic.parentElement;
+        safe && parent && parent !== shapes;
+        parent = parent.parentElement
+      ) {
+        if (
+          ['del', 'moveFrom', 'Fallback', 'grpSp', 'object', 'AlternateContent'].includes(parent.localName) ||
+          (parent.localName === 'r' && (first(parent, 'vanish') || first(parent, 'webHidden'))) ||
+          ['true', '1'].includes(attr(child(parent, 'docPr'), 'hidden'))
+        )
+          safe = false
+      }
+      if (bounds) {
+        const off = child(transform, 'off'),
+          ext = child(transform, 'ext')
+        const x = Number(attr(off, 'x')),
+          y = Number(attr(off, 'y'))
+        const w = Number(attr(ext, 'cx')),
+          h = Number(attr(ext, 'cy'))
+        safe =
+          safe &&
+          pic.parentElement === shapes &&
+          x >= 0 &&
+          y >= 0 &&
+          w > 0 &&
+          h > 0 &&
+          x + w <= bounds.width &&
+          y + h <= bounds.height
+      }
+      if (safe) map.set(pic, media)
+      else skip()
+    }
+    return map
+  }
+
   // Convert Office Math into explicit grouping rather than flattening 1/2 to 12.
-  function officeText(el, depth = 0) {
+  function officeText(el, depth = 0, picture) {
     if (!el) return ''
     if (depth > 80) fail('Office 文档嵌套过深。')
     const key = el.localName
-    const text = (x) => officeText(x, depth + 1)
+    const text = (x) => officeText(x, depth + 1, picture)
     const field = (name) => text(child(el, name))
     const inside = (sep = '') => Array.from(el.children, text).join(sep)
     switch (key) {
@@ -1193,6 +1379,30 @@
       case 'fallback':
       case 'Fallback':
         return ''
+      case 'pic':
+        return picture?.(el) || ''
+      case 'acc': {
+        const mark = attr(first(el, 'chr'), 'val') || '\u0302'
+        const accent = {
+          '\u20d7': 'vec',
+          '\u0302': 'hat',
+          '\u0307': 'dot',
+          '\u0308': 'ddot',
+          '\u0303': 'tilde',
+        }[mark]
+        return (accent || 'accent[' + mark + ']') + '(' + field('e') + ')'
+      }
+      case 'bar':
+        return (attr(first(el, 'pos'), 'val') === 'bot' ? 'underline(' : 'overline(') + field('e') + ')'
+      case 'func':
+        return field('fName') + '(' + field('e') + ')'
+      case 'sPre':
+        return '_(' + field('sub') + ')^(' + field('sup') + ')' + field('e')
+      case 'eqArr':
+        return Array.from(el.children)
+          .filter((t) => t.localName === 'e')
+          .map(text)
+          .join('\n')
       case 'f':
         return '(' + field('num') + ')/(' + field('den') + ')'
       case 'sSup':
@@ -1270,22 +1480,39 @@
     }
   }
 
-  async function readOffice(file, kind, { add, warn, progress }) {
-    const zip = await officePackage(file)
+  async function readOffice(file, kind, { add, warn, progress }, opened) {
+    const zip = opened || (await officePackage(file))
     const paths = zip.names
-    if (paths.some((path) => /\/media\/[^/]+$/.test(path)))
+    if (kind === 'xlsx' && paths.some((path) => /\/media\/[^/]+$/.test(path)))
       warn('内嵌图片未转写。若图形或扫描文字影响理解，请另存为 PDF 或选择原图。')
     if (kind === 'docx') {
       const doc = await zip.xml('word/document.xml')
       const body = first(doc, 'body')
       if (!body) fail('DOCX 未找到正文。')
-      const raw = officeText(body)
-      if (!raw.trim()) fail('DOCX 中没有可提取的正文。扫描或图片文档请另存为 PDF。')
+      const rels = await relationships(zip, 'word/document.xml')
+      const media = visiblePictures(body, rels, warn)
+      const names = []
+      // Internal markers are impossible in source XML. Remove them before
+      // splitting, so existing Word citations keep their text offsets.
+      const raw = officeText(body, 0, (el) => {
+        if (!media.has(el)) return ''
+        names.push(media.get(el))
+        return '\x01' + (names.length - 1) + '\x02'
+      })
+      if (!raw.trim()) fail('DOCX 中没有可提取的正文或可用嵌图，请另存为 PDF。')
       let sectionNumber = 1
       const breaks = raw.split(/\f+/)
-      for (const section of breaks) {
-        let at = 0
-        while (at < section.length) {
+      for (const original of breaks) {
+        const positions = []
+        let removed = 0
+        const section = original.replace(/\x01(\d+)\x02/g, (match, id, offset) => {
+          positions.push({ at: offset - removed, name: names[Number(id)] })
+          removed += match.length
+          return ''
+        })
+        let at = 0,
+          index = 0
+        while (at < section.length || index < positions.length) {
           let end = Math.min(section.length, at + 20000)
           if (end < section.length) {
             const boundary = section.lastIndexOf('\n', end)
@@ -1293,9 +1520,12 @@
             end = leftSafe(section, end)
           }
           const part = section.slice(at, end).trim()
-          if (part) {
+          const figures = []
+          while (index < positions.length && (positions[index].at < end || end === section.length))
+            figures.push(positions[index++].name)
+          if (part || figures.length) {
             const label = '正文片段 ' + sectionNumber++
-            add(label, part)
+            add(label, part, false, figures)
           }
           at = end
         }
@@ -1307,6 +1537,8 @@
     const main = slide ? 'ppt/presentation.xml' : 'xl/workbook.xml'
     const list = await zip.xml(main),
       rel = await relationships(zip, main)
+    const size = slide && first(list, 'sldSz')
+    const bounds = slide && { width: Number(attr(size, 'cx')), height: Number(attr(size, 'cy')) }
     const ordered = nodes(list, slide ? 'sldId' : 'sheet').map((el) => {
       const id = Array.from(el.attributes).find((a) => a.localName === 'id' && a.namespaceURI)?.value
       return {
@@ -1341,6 +1573,7 @@
       const { path, name, hidden } = ordered[index]
       const tree = await zip.xml(path)
       let text = '',
+        figures = [],
         label
       if (slide) {
         label = `第 ${index + 1} 张幻灯片`
@@ -1350,7 +1583,10 @@
         }
         const shapes = first(tree, 'spTree')
         text = officeText(shapes).trim()
-        const notesPath = [...(await relationships(zip, path)).values()].find((path) =>
+        const rels = await relationships(zip, path)
+        if (!['0', 'false'].includes(attr(tree.documentElement, 'show')))
+          figures = [...visiblePictures(shapes, rels, warn, bounds).values()]
+        const notesPath = [...rels.values()].find((path) =>
           /^ppt\/notesSlides\/notesSlide\d+\.xml$/.test(path),
         )
         if (notesPath) {
@@ -1367,7 +1603,7 @@
             warn('已提取演讲者备注，提问前请核对引用片段。')
           }
         }
-        if (!text) warn('部分幻灯片未读到文字，请将图片类幻灯片导出为 PDF 或图片。')
+        if (!text && !figures.length) warn('部分幻灯片未读到文字或可用嵌图，请对照 PDF 原页。')
       } else {
         label = '工作表 ' + (name || index + 1) + (hidden ? '（隐藏）' : '')
         if (hidden) warn('文档中有隐藏工作表，已标注。请在提问前核对引用。')
@@ -1402,11 +1638,11 @@
           if (line) text += line + '\n'
         }
       }
-      add(label, text.trim())
+      add(label, text.trim(), false, figures)
       progress(index + 1, ordered.length, label)
       if (index % 6 === 5) await tick()
     }
   }
 
-  globalThis.Materials = Object.freeze({ read, pageImage, select, scope, calendar })
+  globalThis.Materials = Object.freeze({ read, pageImage, pageImages, imageBand, select, scope, calendar })
 })()

@@ -33,13 +33,13 @@
     const ka = keys(a)
     return ka.length === keys(b).length && ka.every((k) => Object.hasOwn(b, k) && same(a[k], b[k]))
   }
-  function selection(m) {
+  function selection(m, count) {
     return (
       obj(m) &&
       ['auto', 'full'].includes(m.scope) &&
       array(
         m.selection,
-        10,
+        count,
         (v) => obj(v) && id(v.id) && text(v.pictures, 2000) && text(v.range, 2000) && optDay(v.pickedOn),
       ) &&
       unique(m.selection)
@@ -51,12 +51,13 @@
         str(p.schedule, 30000) &&
         str(p.courses, 30000) &&
         str(p.preferences, 30000) &&
-        selection(p.calendar) &&
+        selection(p.calendar, 24) &&
         (p.calendar.readTimes == null || typeof p.calendar.readTimes === 'boolean') &&
-        selection(p.materials) &&
+        selection(p.materials, 50) &&
         optDay(p.anchor) &&
         optDay(p.preferredOn) &&
         optDay(p.courseOn) &&
+        (p.planDays == null || (Number.isInteger(p.planDays) && range(p.planDays, 1, 90))) &&
         (p.maxMinutes == null || range(p.maxMinutes, 0, 1440)) &&
         Number.isInteger(p.maxTokens) &&
         range(p.maxTokens, 3000, 16000) &&
@@ -93,15 +94,22 @@
     profile(d.profile)
   }
   function refs(a, allowed) {
-    return array(a, 180, (s) => allowed.has(s)) && new Set(a).size === a.length
+    return array(a, 9999, (s) => allowed.has(s)) && new Set(a).size === a.length
   }
   function catalogue(c) {
-    expect(obj(c) && id(c.id) && day(c.date), '目录版本')
+    expect(
+      obj(c) &&
+        id(c.id) &&
+        day(c.date) &&
+        (c.end == null ||
+          (day(c.end) && c.end >= c.date && Date.parse(c.end) - Date.parse(c.date) <= 365 * 86400000)),
+      '目录版本',
+    )
     profile(c.profile)
     expect(
       array(
         c.sources,
-        180,
+        9999,
         (s) =>
           obj(s) &&
           str(s.id, 5) &&
@@ -131,7 +139,7 @@
         if (
           !array(
             k.chapters,
-            200,
+            1000,
             (t) =>
               obj(t) &&
               str(t.title, 400) &&
@@ -146,7 +154,7 @@
         const titles = new Set(k.chapters.map((t) => t.title))
         return array(
           k.formulas,
-          400,
+          6000,
           (f) =>
             obj(f) &&
             str(f.latex, 6000) &&
@@ -160,7 +168,7 @@
       }),
       '课程、公式或出处',
     )
-    return { date: c.date, allowed }
+    return { date: c.date, end: c.end || c.date, allowed }
   }
   function feedback(f) {
     return (
@@ -181,6 +189,7 @@
       str(s.title, 400) &&
       s.title.trim() &&
       text(s.chapter, 400) &&
+      (s.related == null || array(s.related, 1000, (v) => str(v, 400))) &&
       text(s.method, 2000) &&
       text(s.reason, 2000) &&
       text(s.goal, 2000) &&
@@ -210,6 +219,7 @@
       '版本列表',
     )
     const catalogs = new Map()
+    const covers = (row, date) => !!row && row.date <= date && date <= row.end
     for (const c of p.catalogs) {
       const evidence = catalogue(c)
       expect(!catalogs.has(c.id), '目录编号')
@@ -232,9 +242,15 @@
             id(d.id) &&
             !ids.has(d.id) &&
             day(d.date) &&
+            (d.period == null ||
+              (day(d.period.start) &&
+                day(d.period.end) &&
+                d.period.start <= d.date &&
+                d.period.end >= d.date &&
+                Date.parse(d.period.end) - Date.parse(d.period.start) < 90 * 86400000)) &&
             (!active || !dates.has(d.date)) &&
             stamp(d.at) &&
-            catalogs.get(d.catalog)?.date === d.date &&
+            covers(catalogs.get(d.catalog), d.date) &&
             clock(d.after, true) &&
             text(d.adjust, 12000) &&
             optDay(d.adjustedOn) &&
@@ -273,7 +289,7 @@
             obj(s) &&
               id(s.id) &&
               !seen.has(s.id) &&
-              c?.date === d.date &&
+              covers(c, d.date) &&
               task(s, c.allowed) &&
               s.start >= end,
             '时段、资料引用或学习反馈',
@@ -327,7 +343,7 @@
     const p = book?.planner
     expect(obj(p) && Array.isArray(p.catalogs) && Array.isArray(book.spaces), '共享原文结构')
     const row = (r) => {
-      expect(obj(r) && Array.isArray(r.sources) && r.sources.length <= 180, '共享原文列表')
+      expect(obj(r) && Array.isArray(r.sources) && r.sources.length <= 9999, '共享原文列表')
       return { ...r, sources: r.sources.map(transform) }
     }
     const spaces = book.spaces.map((s) => {

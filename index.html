@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-IyaAUE5sbi1noOazyXxl4MX5TZWp4o/67GCp/R0Gfj0='; connect-src 'self' https://api.deepseek.com/chat/completions; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-2O3wSk9fK/b6+vYh2K8nrxPN1d+MfA7Mg9KuxlDGp9E='; connect-src 'self' https://api.deepseek.com/chat/completions; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
     <meta name="referrer" content="no-referrer" />
     <meta name="apple-mobile-web-app-title" content="理工研习室" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -65,7 +65,7 @@
       var view = document.createElement('main')
       view.style.cssText = 'max-width:32em;margin:15vh auto;padding:24px;line-height:1.8'
       var title = document.createElement('h2')
-      title.textContent = '理工研习室 V1.0'
+      title.textContent = '理工研习室 V2.0'
       view.appendChild(title)
       view.appendChild(document.createTextNode(issue))
       document.body.textContent = ''
@@ -77,12 +77,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#11534e" />
     <meta name="description" content="从个人作息、课程和教材开始，制定每天的研习计划。" />
-    <title>理工研习室 V1.0</title>
-    <link rel="stylesheet" href="app-v1.css?v=4601d7b860f1e9b9" integrity="sha256-RgHXuGDx6bnMcwhgh+aM2YwQx4ICcUiMMpXMSVbEIxI=" />
-    <script defer src="app-v1.js?v=76165ee6b96a9ef2" integrity="sha256-dhZe5rlqnvIx5RlcwwlgulQOInJYAwayBzy25ARUONo="></script>
+    <title>理工研习室 V2.0</title>
+    <link rel="stylesheet" href="app-v2.css?v=08616858d5c2e475" integrity="sha256-CGFoWNXC5HWHDD37q/KeOW7DErzfL9+hvfLqmJKDFUg=" />
+    <script defer src="app-v2.js?v=ab34f6ab67762738" integrity="sha256-qzT2q2d2JzhmV1MZfgFkUSIhF2/9FUkc2uIetU82eD0="></script>
   </head>
   <body>
-    <section id="web-opening" role="status" style="font:16px/1.7 system-ui;text-align:center;padding:20vh 24px;color:#105c55"><strong>理工研习室 V1.0</strong><p id="web-opening-text">正在打开个人学习空间…</p><button type="button" hidden id="web-retry" style="font:inherit;min-height:44px;padding:6px 22px">重新载入</button></section>
+    <section id="web-opening" role="status" style="font:16px/1.7 system-ui;text-align:center;padding:20vh 24px;color:#105c55"><strong>理工研习室 V2.0</strong><p id="web-opening-text">正在打开个人学习空间…</p><button type="button" hidden id="web-retry" style="font:inherit;min-height:44px;padding:6px 22px">重新载入</button></section>
     <div class="shell">
       <aside id="side"></aside>
       <div class="main">

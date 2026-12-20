@@ -130,5 +130,52 @@ const NumericReview = (() => {
     }
     return issues
   }
-  return Object.freeze({ arithmetic, readings, warnings, solution, accuracy, significant })
+  // The generated exercise has two independent channels: a grading expression
+  // and a written derivation. Do not silently mark one against the other if
+  // they disagree. This checks arithmetic only, never a proof or a premise.
+  function consistent(b, target) {
+    if (!target || !b.solution?.trim() || solution(b, target).length) return false
+    const clean = (s) =>
+      s
+        .replace(/\\(?:mathrm|text)\s*\{([^{}]{1,48})\}/g, '$1')
+        .replace(/\\boxed\s*\{([^{}]{1,48})\}/g, '$1')
+        .replace(/\\(?:times|cdot)\b/g, '*')
+        .replace(/\\approx\b/g, '≈')
+        .replace(/\\[;,!]/g, '')
+        .replace(/[\s$]/g, '')
+        .replaceAll('−', '-')
+        .replaceAll('×', '*')
+        .replaceAll('÷', '/')
+        .replaceAll('π', 'pi')
+    const text = clean(b.solution).replace(/[。；;！]+$/, '')
+    const marked = text.match(/核算式[=：:]([^。；;]+)$/)
+    if (marked) {
+      try {
+        const actual = Scene.evaluate(marked[1])
+        if (
+          !Number.isFinite(actual) ||
+          Math.abs(actual - target.number) >
+            Number.EPSILON * 16 * Math.max(Math.abs(actual), Math.abs(target.number))
+        )
+          return false
+      } catch {
+        return false
+      }
+    }
+    const prose = text.replace(/核算式[=：:][^。；;]+$/, '').replace(/[。；;！]+$/, '')
+    const literal = prose.match(
+      /(?:答案(?:为|是|约为)?|结果(?:为|是|约为)?|得到|约为|=|≈)[：:]?([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)([a-zA-Z°℃Ω%μ]+(?:\/[a-zA-Z]+)?)?$/,
+    )
+    if (literal) {
+      const unit = clean(b.unit || '').normalize('NFKC')
+      if (literal[2] && /^[a-zA-Z°Ω%μ/]+$/.test(unit) && literal[2].normalize('NFKC') !== unit) return false
+      return ChartCheck.matches(target, Number(literal[1]))
+    }
+    if (marked) return true
+    const expr = clean(b.expr)
+    const i = text.indexOf(expr)
+    return i >= 0 && !/[\w.]/.test(text[i - 1] || '') && !/[\w.]/.test(text[i + expr.length] || '')
+  }
+  return Object.freeze({ arithmetic, readings, warnings, solution, consistent, accuracy, significant })
 })()
+globalThis.NumericReview = NumericReview

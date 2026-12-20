@@ -39,6 +39,43 @@
     })
     return expr
   }
+  // A single sine/cosine and an explicit sample interval in seconds are
+  // enough to calculate a second, independent readout on the same slider.
+  // Do not infer a frequency from the title, a named course, or a snapshot.
+  function addSampleReadout(scene, notes) {
+    const stems = scene.curves.filter((c) => c.spacing && c.style === 'stem')
+    if (
+      stems.length !== 1 ||
+      scene.metrics.length >= 16 ||
+      !/(?:\bs\b|秒|second)/i.test(scene.xLabel) ||
+      /毫秒|微秒|纳秒|\b(?:ms|us|ns)\b/i.test(scene.xLabel)
+    )
+      return
+    const sampled = stems[0]
+    const rate = sampled.spacing.replace(/\s/g, '').match(/^1\/([a-zA-Z]\w*|\d+(?:\.\d+)?)$/)?.[1]
+    const wave = sampled.expr
+      .replace(/\s/g, '')
+      .match(/^-?(?:sin|cos)\(2\*pi\*([a-zA-Z]\w*|\d+(?:\.\d+)?)\*x\)$/)
+    if (!rate || !wave || !/(?:采样|样点|sampl)/i.test(sampled.label + ' ' + scene.title)) return
+    const freq = wave[1]
+    const valid = (t, positive) =>
+      Number.isFinite(+t)
+        ? positive
+          ? +t > 0
+          : +t >= 0
+        : scene.params.some(
+            (p) => p.key === t && (positive ? p.min > 0 : p.min >= 0) && (!p.unit || /^Hz$/i.test(p.unit)),
+          )
+    if (!valid(freq, false) || !valid(rate, true) || freq === rate) return
+    const label = '折叠后频率 |f − k·fs|'
+    const expr = 'abs(' + freq + '-round(' + freq + '/' + rate + ')*' + rate + ')'
+    const existing = scene.metrics.find((m) => m.label === label)
+    if (existing) Object.assign(existing, { expr, unit: 'Hz' })
+    else scene.metrics.push({ label, expr, unit: 'Hz' })
+    notes.add(
+      '按采样间隔计算折叠后频率。k 是最接近 f/fs 的整数，结果在 0 到 fs/2 之间。只看频率大小无法判断相位。',
+    )
+  }
   function prepare(block, sources = []) {
     const scene = structuredClone(block.scene),
       notes = new Set()
@@ -101,8 +138,29 @@
         notes.add('横轴覆盖所选数据的实际范围。')
       }
     }
-    for (const c of scene.curves) c.expr = normalize(c.expr, scene, notes, true)
+    for (const c of scene.curves) {
+      c.expr = normalize(c.expr, scene, notes, true)
+      if (c.spacing != null) c.spacing = normalize(c.spacing, scene, notes)
+      if (c.spacing == null && ['stem', 'bars'].includes(c.style)) {
+        // Restore the explicit sample rate in older notebook expressions such
+        // as g(round(x*Fs)/Fs) only when the two rate symbols match exactly.
+        const compact = c.expr.replace(/\s/g, '')
+        const sample = compact.match(/\bround\((?:x\*([a-zA-Z]\w*)|([a-zA-Z]\w*)\*x)\)\/([a-zA-Z]\w*)\b/)
+        const rate = sample?.[1] || sample?.[2]
+        if (
+          rate &&
+          sample[3] === rate &&
+          scene.params.some((p) => p.key === rate && p.min > 0) &&
+          /时间|秒|\bs\b|time/i.test(scene.xLabel || '') &&
+          /采样|样点|samples?/i.test(c.label + ' ' + scene.title)
+        ) {
+          c.spacing = '1/' + rate
+          notes.add('按取整表达式中的采样率 ' + rate + ' 确定离散点的时间间隔。')
+        }
+      }
+    }
     for (const m of scene.metrics) m.expr = normalize(m.expr, scene, notes)
+    addSampleReadout(scene, notes)
     for (const shape of scene.shapes)
       for (const field of ['x', 'y', 'x2', 'y2', 'r'])
         if (shape[field] != null) shape[field] = normalize(shape[field], scene, notes)
@@ -131,6 +189,11 @@
           notes.add('指标“' + (m.label || m.expr) + '”未绘制。' + err.message)
         }
       }
+    }
+    const bounds = Scene.geometryBounds(scene)
+    if (bounds) {
+      Object.assign(scene, bounds)
+      notes.add('已按图形和滑杆范围等比例调整初始视野。仍可手动缩放。')
     }
     return { scene, notes: [...notes] }
   }

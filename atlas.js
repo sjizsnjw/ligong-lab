@@ -14,14 +14,14 @@
     const unique = new Map()
     for (const item of list(sources)) {
       if (typeof item?.id !== 'string' || !/^S\d{1,4}$/.test(item.id)) continue
-      unique.set(item.id, unique.has(item.id) ? null : item)
+      unique.set(item.id, unique.has(item.id) || item.role === 'schedule' ? null : item)
     }
     return unique
   }
   function normalize(courses, sources) {
     const known = validSources(sources)
     const refs = (v) =>
-      [...new Set(list(v).filter((id) => typeof id === 'string' && known.get(id)))].slice(0, 180)
+      [...new Set(list(v).filter((id) => typeof id === 'string' && known.get(id)))].slice(0, 9999)
     const rows = []
     for (const raw of list(courses)) {
       const name = string(raw?.name, 200)
@@ -44,7 +44,7 @@
             ),
           ].slice(0, 64),
         })
-        if (chapters.length >= 200) break
+        if (chapters.length >= 1000) break
       }
       const titles = new Set(chapters.map((c) => c.title))
       for (const f of list(raw.formulas)) {
@@ -73,7 +73,7 @@
           chapter: titles.has(chapter) ? chapter : '',
           refs: refs(f.refs),
         })
-        if (formulas.length >= 400) break
+        if (formulas.length >= 6000) break
       }
       rows.push({
         name,
@@ -188,7 +188,70 @@
       .map((c) => c.row)
       .join('\n')
   }
-  const api = Object.freeze({ normalize, outline })
+  // Search notation only. The label, expression and physical units remain
+  // untouched, and a power is not equated with an index.
+  const symbols = new Map(
+    Object.entries({
+      alpha: 'α',
+      beta: 'β',
+      gamma: 'γ',
+      delta: 'δ',
+      epsilon: 'ε',
+      varepsilon: 'ε',
+      zeta: 'ζ',
+      eta: 'η',
+      theta: 'θ',
+      vartheta: 'θ',
+      iota: 'ι',
+      kappa: 'κ',
+      lambda: 'λ',
+      mu: 'μ',
+      nu: 'ν',
+      xi: 'ξ',
+      omicron: 'ο',
+      pi: 'π',
+      varpi: 'π',
+      rho: 'ρ',
+      varrho: 'ρ',
+      sigma: 'σ',
+      varsigma: 'σ',
+      tau: 'τ',
+      upsilon: 'υ',
+      phi: 'φ',
+      varphi: 'φ',
+      chi: 'χ',
+      psi: 'ψ',
+      omega: 'ω',
+      nabla: '∇',
+      partial: '∂',
+      int: '∫',
+      oint: '∮',
+      sum: '∑',
+      prod: '∏',
+      infty: '∞',
+      times: '×',
+      cdot: '·',
+      pm: '±',
+      le: '≤',
+      leq: '≤',
+      ge: '≥',
+      geq: '≥',
+    }),
+  )
+  function searchKey(value) {
+    return String(value ?? '')
+      .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+/g, (s) => '^' + s.normalize('NFKC'))
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(
+        /\\(?:mathbf|mathrm|mathcal|mathsf|boldsymbol|mathit|left|right|displaystyle|textstyle)(?![a-z])/g,
+        '',
+      )
+      .replace(/[a-z]{2,}/g, (s) => symbols.get(s) || s)
+      .replace(/[\s\\{}$_]/g, '')
+      .replace(/−/g, '-')
+  }
+  const api = Object.freeze({ normalize, outline, searchKey })
   if (typeof module !== 'undefined' && module.exports) module.exports = api
   root.Atlas = api
 })(globalThis)

@@ -54,7 +54,7 @@
       var view = document.createElement('main')
       view.style.cssText = 'max-width:32em;margin:15vh auto;padding:24px;line-height:1.8'
       var title = document.createElement('h2')
-      title.textContent = '理工研习室 V1.0'
+      title.textContent = '理工研习室 V2.0'
       view.appendChild(title)
       view.appendChild(document.createTextNode(issue))
       document.body.textContent = ''

@@ -1,0 +1,101 @@
+/* Keep the handbook in the same palette as the course reader. */
+#atlas .catalog-coverage {
+  margin: 0 0 var(--at-gap);
+  padding: clamp(14px, 2vw, 23px);
+}
+#atlas :is(.catalog-coverage-title, .catalog-section-filter) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+#atlas .catalog-coverage-title h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+#atlas .catalog-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(5px, 1vw, 12px);
+  margin: 14px 0;
+}
+#atlas .catalog-stats > div {
+  min-width: 0;
+  padding: clamp(7px, 1vw, 13px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  border-radius: 12px;
+  background: var(--at-bg);
+  border: 1px solid var(--at-edge);
+}
+#atlas .catalog-stats b {
+  color: var(--accent);
+  font-size: clamp(18px, 2vw, 24px);
+  font-variant-numeric: tabular-nums;
+}
+#atlas .catalog-stats :is(small, span) {
+  font-size: 0.84rem;
+}
+#atlas .catalog-stats .catalog-attention {
+  background: color-mix(in srgb, #dc9228 10%, var(--panel));
+  border-color: color-mix(in srgb, #dc9228 32%, var(--border));
+}
+#atlas .catalog-stats .catalog-attention b {
+  color: color-mix(in srgb, #dc9228 55%, currentColor);
+}
+#atlas .catalog-coverage p {
+  margin: 6px 0 0;
+}
+#atlas .catalog-section-filter {
+  justify-content: flex-start;
+  margin-bottom: 12px;
+}
+#atlas #atlas-chapter {
+  min-width: 0;
+  flex: 1 1 250px;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  padding: 8px 12px;
+  min-height: 42px;
+}
+#atlas :is(.catalog-review, .catalog-extra) {
+  margin: 10px 0;
+}
+#atlas :is(.catalog-review, .catalog-extra) summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 0.93rem;
+  padding: 6px 0;
+}
+#atlas .catalog-extra textarea {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+}
+#atlas :is(#plan-error, #plan-live):empty {
+  display: none;
+}
+#atlas #plan-live:not(:empty) {
+  margin-bottom: 14px;
+}
+#atlas .atlas-sources {
+  max-height: min(45vh, 380px);
+  overflow: auto;
+}
+@media (max-width: 520px) {
+  #atlas .catalog-stats > div {
+    flex-direction: column;
+  }
+  #atlas .catalog-stats :is(small, span) {
+    font-size: 0.76rem;
+  }
+  #atlas .catalog-stats b {
+    font-size: 1.07rem;
+  }
+  #atlas .catalog-section-filter .btn {
+    flex: 1 1 auto;
+  }
+}

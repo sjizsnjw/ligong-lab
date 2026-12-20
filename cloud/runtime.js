@@ -1,5 +1,5 @@
-import { createStudio } from './studio-core.js'
-import { infer } from './transport.js'
+import { createStudio } from './studio-core.js?v=598d049df80c7538'
+import { infer } from './transport.js?v=598d049df80c7538'
 
 // One tab, one isolated session. The UI never receives the key or session ID.
 export function createClient() {
@@ -22,8 +22,12 @@ export function createClient() {
     await studio.handle(id, 'generate', input, emit, signal)
     if (signal?.aborted) throw Error('已停止生成。')
     if (result?.type === 'error') {
-      const held = result.held ? ' 本次用量未确认，会话暂保留 ¥' + result.held.toFixed(4) + ' 预算。' : ''
-      throw Error(result.message + held)
+      const held = result.held ? ' 本次用量未确认，请核对 DeepSeek 账单。' : ''
+      throw Object.assign(Error(result.message + held), {
+        code: result.code,
+        metadata: result.metadata,
+        session: result.session,
+      })
     }
     if (result?.type !== 'done') throw Error('连接中断，未得到完整内容。旧版本已保留。')
     return result
